@@ -4,6 +4,7 @@ use W's box fixture with their own stub sudo that runs the real /usr/bin/ffmpeg 
 unit; the real-Blender test runs the true pipeline in a tmp HOME with the D3 ffmpeg argv."""
 from __future__ import annotations
 
+import ctypes.util
 import getpass
 import hashlib
 import json
@@ -29,6 +30,8 @@ pytestmark = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="mi
 REAL_HOME = os.path.realpath(os.path.expanduser("~"))
 REAL_BLENDER = os.path.join(REAL_HOME, ".local", "bin", "blender")
 HAS_FFMPEG = os.path.exists("/usr/bin/ffmpeg")
+# Blender renders through EGL; a headless box without libEGL aborts it (SIGABRT), so that is "absent" too.
+HAS_EGL = ctypes.util.find_library("EGL") is not None
 
 # A's own sudo stub: the Blender unit writes outputs (and frames for the fs_* and failure modes);
 # the ffmpeg unit runs the real /usr/bin/ffmpeg with the checked argv, or fails on ffmpeg_fail.
@@ -407,7 +410,8 @@ def _vec3s(jdoc, bins, acc):
     return [struct.unpack_from("<3f", bins, off + 12 * i) for i in range(acc["count"])]
 
 
-@pytest.mark.skipif(not (os.path.exists(REAL_BLENDER) and HAS_FFMPEG), reason="real Blender or ffmpeg absent")
+@pytest.mark.skipif(not (os.path.exists(REAL_BLENDER) and HAS_FFMPEG and HAS_EGL),
+                    reason="real Blender, ffmpeg or libEGL absent")
 def test_real_blender_jobs(tmp_path):
     from mac.voice import models3d
     home = tmp_path / "home"

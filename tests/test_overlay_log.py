@@ -172,7 +172,7 @@ def _fake_mac(seen: list[dict]) -> FastAPI:
 def mac_log_proxy(monkeypatch):
     seen: list[dict] = []
     transport = httpx.ASGITransport(app=_fake_mac(seen))
-    monkeypatch.setenv(screen.MAC_GATEWAY_ENV, "http://mac.test")
+    monkeypatch.setenv(screen.MAC_GATEWAY_ENV, "https://mac.test")  # https only: screen._mac_gateway
     monkeypatch.setattr(overlay_log, "_mac_client", lambda: httpx.AsyncClient(transport=transport))
     return seen
 
@@ -205,7 +205,7 @@ def test_forwarding_mac_offline_is_503(gateway_server, monkeypatch):
     def refuse(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("down", request=request)
 
-    monkeypatch.setenv(screen.MAC_GATEWAY_ENV, "http://mac.test")
+    monkeypatch.setenv(screen.MAC_GATEWAY_ENV, "https://mac.test")  # https only: screen._mac_gateway
     monkeypatch.setattr(overlay_log, "_mac_client",
                         lambda: httpx.AsyncClient(transport=httpx.MockTransport(refuse)))
 
@@ -238,7 +238,7 @@ def test_forwarding_mac_422_passes_through(gateway_server, monkeypatch):
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(422, json={"detail": "bad since"})
 
-    monkeypatch.setenv(screen.MAC_GATEWAY_ENV, "http://mac.test")
+    monkeypatch.setenv(screen.MAC_GATEWAY_ENV, "https://mac.test")  # https only: screen._mac_gateway
     monkeypatch.setattr(overlay_log, "_mac_client",
                         lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
 
@@ -328,7 +328,7 @@ MALFORMED = [
 @pytest.mark.parametrize("body", MALFORMED)
 def test_malformed_mac_payload_is_503(monkeypatch, body):
     """A skewed or hostile Mac answer is 'mac offline', never a 500 (forward) ..."""
-    monkeypatch.setenv(screen.MAC_GATEWAY_ENV, "http://mac.test")
+    monkeypatch.setenv(screen.MAC_GATEWAY_ENV, "https://mac.test")  # https only: screen._mac_gateway
     monkeypatch.setattr(config, "get_token", lambda path=None, name="token": "tok")
     monkeypatch.setattr(overlay_log, "_mac_client", lambda: httpx.AsyncClient(
         transport=httpx.MockTransport(lambda request: httpx.Response(200, json=body))))
@@ -364,7 +364,7 @@ def test_odd_health_keeps_commit_null(overlay_service, monkeypatch):
 
 
 def test_forwarding_mac_422_with_odd_body(monkeypatch):
-    monkeypatch.setenv(screen.MAC_GATEWAY_ENV, "http://mac.test")
+    monkeypatch.setenv(screen.MAC_GATEWAY_ENV, "https://mac.test")  # https only: screen._mac_gateway
     monkeypatch.setattr(config, "get_token", lambda path=None, name="token": "tok")
     monkeypatch.setattr(overlay_log, "_mac_client", lambda: httpx.AsyncClient(
         transport=httpx.MockTransport(lambda request: httpx.Response(422, json=["bad"]))))
@@ -396,7 +396,7 @@ def test_forwarder_imports_without_overlay_stack(monkeypatch):
     seen: list[dict] = []
     app = FastAPI()
     app.include_router(fresh.router)
-    monkeypatch.setenv(screen.MAC_GATEWAY_ENV, "http://mac.test")
+    monkeypatch.setenv(screen.MAC_GATEWAY_ENV, "https://mac.test")  # https only: screen._mac_gateway
     monkeypatch.setattr(config, "get_token",
                         lambda path=None, name="token": IOS_TOKEN if name == "ios_token" else "shared-tok")
     monkeypatch.setattr(fresh, "_mac_client",
