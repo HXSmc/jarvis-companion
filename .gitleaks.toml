@@ -1,5 +1,10 @@
 title = "gitleaks config"
 
-[[allowlists]]
+# Default rules plus this allowlist. Without [extend] this file had no rules at all, so
+# gitleaks (which loads it automatically, e.g. from scripts/privacy-guard.sh) found nothing.
+[extend]
+useDefault = true
+
+[allowlist]
 description = "sha256 integrity pins for the vendored noVNC assets — 64-hex digests of public files, not secrets"
 paths = ['''gateway/static/novnc-sha256\.json''']
