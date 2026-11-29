@@ -32,6 +32,9 @@ import uuid
 from pathlib import Path
 
 # The gateway /siri/hey URL is deployment-private: env or --url, no default.
+# Split deploy (2026-10-16): point it at the box gateway (where the phone's iOS
+# websocket lives), not the Mac; then re-run this script and re-import the
+# Shortcut on the phone (one "Add Shortcut" tap).
 DEFAULT_URL = os.environ.get("JARVIS_SHORTCUT_URL", "")
 
 # The magic-variable placeholder: literal U+FFFC in the string, never an XML

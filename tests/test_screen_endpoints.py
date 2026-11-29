@@ -51,6 +51,7 @@ def fake_capture(monkeypatch):
         return FAKE_JPEG, w, q
 
     monkeypatch.setattr(mac_driver, "capture_jpeg", capture_jpeg)
+    monkeypatch.setattr(sys, "platform", "darwin")  # in-process Mac path; off macOS it 503s
     return calls
 
 
@@ -58,6 +59,7 @@ def fake_capture(monkeypatch):
 def fake_send_events(monkeypatch):
     calls: list[list[dict]] = []
     monkeypatch.setattr(mac_driver, "send_events", lambda events: calls.append(events))
+    monkeypatch.setattr(sys, "platform", "darwin")  # in-process Mac path; off macOS it 503s
     return calls
 
 
@@ -286,3 +288,27 @@ def test_cursor_toggle_leads_scrollable_key_row(gateway_server):
                 assert html.index('id="cursor-toggle"') < html.index('class="key"'), target
 
     asyncio.run(run())
+
+
+def test_key_events_accept_chars_and_every_key_maps_on_mac_and_windows():
+    """Letters/digits/punctuation are valid keys (cmd+L, cmd+V, cmd+A) and
+    every _Key literal has a Mac keycode and a Windows VK."""
+    import ast
+    import typing
+
+    for key in ("l", "v", "a", "5", "\\", "/"):
+        screen.ScreenEvent(type="key", key=key, mods=["cmd"])
+    for bad in ("ab", "A", "é"):
+        with pytest.raises(ValueError):
+            screen.ScreenEvent(type="key", key=bad)
+
+    keys = set(typing.get_args(screen._Key))
+    src = (Path(__file__).resolve().parent.parent / "mac/screen/driver.py").read_text()
+    node = next(n for n in ast.parse(src).body
+                if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "KEYCODES")
+    mac_codes = ast.literal_eval(node.value)
+    assert keys == set(mac_codes), keys ^ set(mac_codes)
+    assert len(set(mac_codes.values())) == len(mac_codes)  # no duplicate keycodes
+
+    from windows.agent import commands
+    assert keys == set(commands.VK), keys ^ set(commands.VK)

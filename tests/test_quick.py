@@ -45,6 +45,19 @@ def quick_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         quick, "_project_tokens", lambda: {"nimbus", "notekit", "jarvis", "companion"}
     )
+    # Never the real Secrets/ folder; agy cooldown never leaks between tests.
+    monkeypatch.setattr(quick, "_SECRETS_DIR", Path("/nonexistent-jarvis-test-secrets"))
+    monkeypatch.setattr(quick, "_agy_down_until", 0.0)
+    # No real claude: a test that reaches run_claude without its own stub gets no answer.
+    monkeypatch.setattr(quick._brain, "run_claude", lambda *a, **k: None)
+
+
+def _stub_brain(monkeypatch: pytest.MonkeyPatch, fn) -> None:
+    """Both brain entry points: run_claude (prompt with notes) and reply (bare question)."""
+    from mac.voice import brain
+
+    monkeypatch.setattr(brain, "reply", fn)
+    monkeypatch.setattr(brain, "run_claude", fn)
 
 
 def _post(
@@ -360,7 +373,7 @@ def test_ask_web_claude_not_logged_in_brain_down(
         raise RuntimeError("brain down")
 
     _web_route_env(monkeypatch, agy_rc=1, claude_stdout="Not logged in")
-    monkeypatch.setattr(brain, "reply", boom)
+    _stub_brain(monkeypatch, boom)
 
     resp = _post({"q": "what is the capital of Chile?"})
     assert resp.status_code == 200
@@ -380,7 +393,7 @@ def test_ask_web_engine_off_no_subprocess(quick_env, monkeypatch: pytest.MonkeyP
         raise AssertionError("no subprocess may run when web_engine is off")
 
     monkeypatch.setattr(quick.subprocess, "run", spy)
-    monkeypatch.setattr(brain, "reply", lambda transcript, timeout_s=60: "stub brain answer")
+    _stub_brain(monkeypatch, lambda transcript, timeout_s=60: "stub brain answer")
 
     resp = _post({"q": "what is the capital of Chile?"})
     assert resp.status_code == 200
@@ -424,7 +437,7 @@ def test_ask_openrouter_failure_falls_back_to_brain(
     monkeypatch.setattr(quick, "_openrouter", boom)
     # Both web CLIs fail too — the brain is the last resort.
     _stub_cli(monkeypatch, agy_rc=1, claude_rc=1)
-    monkeypatch.setattr(brain, "reply", lambda transcript, timeout_s=60: "stub brain answer")
+    _stub_brain(monkeypatch, lambda transcript, timeout_s=60: "stub brain answer")
 
     resp = _post({"q": "tell me about the nimbus ledger"})
     assert resp.status_code == 200
@@ -443,7 +456,7 @@ def test_ask_brain_skip_short_circuits(quick_env, monkeypatch: pytest.MonkeyPatc
 
     monkeypatch.setattr(quick, "retrieve", lambda q, vault_root=None: ([], 0))
     monkeypatch.setattr(quick, "route_question", lambda q, vault_hits: "brain")
-    monkeypatch.setattr(brain, "reply", spy)
+    _stub_brain(monkeypatch, spy)
 
     resp = _post({"q": "write me a haiku about backups", "brain": "skip"})
     assert resp.status_code == 200
@@ -478,7 +491,7 @@ def test_ask_web_echo_falls_back_to_brain(quick_env, monkeypatch: pytest.MonkeyP
     q = "what is the capital of Chile?"
     # Both CLIs parrot the question back — never an answer.
     calls = _web_route_env(monkeypatch, web_content=q)
-    monkeypatch.setattr(brain, "reply", lambda transcript, timeout_s=60: "stub brain answer")
+    _stub_brain(monkeypatch, lambda transcript, timeout_s=60: "stub brain answer")
 
     resp = _post({"q": q})
     assert resp.status_code == 200
@@ -497,7 +510,7 @@ def test_ask_web_echo_skip_returns_null(quick_env, monkeypatch: pytest.MonkeyPat
 
     q = "what is the capital of Chile?"
     _web_route_env(monkeypatch, web_content=q)
-    monkeypatch.setattr(brain, "reply", spy)
+    _stub_brain(monkeypatch, spy)
 
     resp = _post({"q": q, "brain": "skip"})
     assert resp.status_code == 200
@@ -515,7 +528,7 @@ def test_ask_web_unknown_brain_down(quick_env, monkeypatch: pytest.MonkeyPatch) 
 
     q = "what is the capital of Chile?"
     _web_route_env(monkeypatch, web_content="UNKNOWN")
-    monkeypatch.setattr(brain, "reply", boom)
+    _stub_brain(monkeypatch, boom)
 
     resp = _post({"q": q})
     assert resp.status_code == 200
@@ -580,7 +593,7 @@ def test_ask_strong_vault_match_skips_jev(quick_env, monkeypatch: pytest.MonkeyP
     from gateway import quick
 
     monkeypatch.setattr(
-        quick, "retrieve", lambda q, vault_root=None: (["karajy: the co-founder is Sara"], (3, 1))
+        quick, "retrieve", lambda q, vault_root=None: (["orbit: the co-founder is Sara"], (3, 1))
     )
 
     def jev_spy(*args, **kwargs):
@@ -594,7 +607,7 @@ def test_ask_strong_vault_match_skips_jev(quick_env, monkeypatch: pytest.MonkeyP
         },
     )
 
-    resp = _post({"q": "who is the co-founder of Karajy?"})
+    resp = _post({"q": "who is the co-founder of Orbit?"})
     assert resp.status_code == 200
     body = resp.json()
     assert body["answer"] == "Sara, the co-founder"
@@ -613,7 +626,7 @@ def test_ask_action_routes_brain_without_jev(quick_env, monkeypatch: pytest.Monk
 
     monkeypatch.setattr(quick, "route_question", jev_spy)
     monkeypatch.setattr(quick, "_openrouter", jev_spy)
-    monkeypatch.setattr(brain, "reply", lambda transcript, timeout_s=60: "stub brain answer")
+    _stub_brain(monkeypatch, lambda transcript, timeout_s=60: "stub brain answer")
 
     resp = _post({"q": "open safari and search flights"})
     assert resp.status_code == 200
@@ -624,7 +637,7 @@ def test_ask_action_routes_brain_without_jev(quick_env, monkeypatch: pytest.Monk
     def brain_spy(*args, **kwargs):
         raise AssertionError("brain.reply must not be called when brain=skip")
 
-    monkeypatch.setattr(brain, "reply", brain_spy)
+    _stub_brain(monkeypatch, brain_spy)
     resp = _post({"q": "open safari and search flights", "brain": "skip"})
     assert resp.status_code == 200
     body = resp.json()
@@ -665,7 +678,7 @@ def test_ask_brain_failure_sentinel(
 
     monkeypatch.setattr(quick, "retrieve", lambda q, vault_root=None: ([], None))
     monkeypatch.setattr(quick, "route_question", lambda q, vault_hits: "brain")
-    monkeypatch.setattr(brain, "reply", lambda transcript, timeout_s=60: failure)
+    _stub_brain(monkeypatch, lambda transcript, timeout_s=60: failure)
 
     resp = _post({"q": "tell me about the nimbus ledger"})
     assert resp.status_code == 200
@@ -684,7 +697,7 @@ def test_ask_web_refusal_falls_to_idontknow(quick_env, monkeypatch: pytest.Monke
 
     q = "what is the tallest building in Riyadh?"
     _web_route_env(monkeypatch, web_content="Cannot fulfill request")
-    monkeypatch.setattr(brain, "reply", boom)
+    _stub_brain(monkeypatch, boom)
 
     resp = _post({"q": q})
     assert resp.status_code == 200
@@ -734,7 +747,7 @@ def test_brain_failure_returns_null(quick_env, monkeypatch: pytest.MonkeyPatch) 
         raise RuntimeError("brain down")
 
     _web_route_env(monkeypatch, web_content="UNKNOWN")
-    monkeypatch.setattr(brain, "reply", boom)
+    _stub_brain(monkeypatch, boom)
 
     resp = _post({"q": "what is the capital of Chile?"})
     assert resp.status_code == 200
@@ -767,7 +780,10 @@ def test_brain_fallback_gets_vault_snippets(quick_env, monkeypatch: pytest.Monke
         },
     )
     _stub_cli(monkeypatch, agy_rc=1, claude_rc=1)
-    monkeypatch.setattr(brain, "reply", fake_reply)
+    # With notes the prompt goes to run_claude: brain.reply would keyword-route
+    # the notes text to a PC command.
+    monkeypatch.setattr(brain, "run_claude", fake_reply)
+    monkeypatch.setattr(brain, "reply", lambda *a, **k: "WRONG: routed via reply")
 
     resp = _post({"q": "who are the co-founders of nimbus"})
     assert resp.status_code == 200
@@ -800,7 +816,7 @@ def test_ask_action_checked_on_raw_utterance(quick_env, monkeypatch: pytest.Monk
         captured.append(transcript)
         return "stub brain answer"
 
-    monkeypatch.setattr(brain, "reply", fake_reply)
+    _stub_brain(monkeypatch, fake_reply)
 
     resp = _post({"q": q})
     assert resp.status_code == 200
@@ -924,3 +940,207 @@ def test_web_answer_skips_second_attempt_when_time_exhausted(monkeypatch: pytest
     result = asyncio.run(quick._web_answer("what is the capital of Chile?", "agy"))
     assert result == (None, None)
     assert calls == []
+
+
+# --- Short-code lookup (owner, 2026-11-02: "what's my FitHub pin") ---------
+
+@pytest.fixture(autouse=True)
+def _default_code_subject(monkeypatch):
+    """JARVIS_DEFAULT_CODE_SUBJECT is env-driven now; these tests use the fixture's entry."""
+    from gateway import quick
+
+    monkeypatch.setattr(quick, "DEFAULT_CODE_SUBJECT", "FitHub")
+
+
+_FAKE_SECRETS = (
+    "## General\n"
+    "- FitHub PIN: 13579\n"
+    "- GitHub token pin 123456\n"
+    "- Wi-Fi password code 55554444\n"
+    "## Bank\n"
+    "- Debit PIN: 1111\n"
+    "## Home\n"
+    "- Door code: 9090\n"
+)
+
+
+def _secrets(tmp_path: Path, text: str = _FAKE_SECRETS) -> Path:
+    (tmp_path / "Projects.md").write_text(text)
+    return tmp_path
+
+
+def test_code_lookup_bold_title_block(tmp_path) -> None:
+    """The vault's real shape: a **Title** line, then a long-labelled PIN bullet."""
+    from gateway import quick
+
+    root = _secrets(tmp_path, (
+        "# Personal assets\n\n"
+        "**FitHub account** — signup 2026-01-01, monthly plan\n"
+        "- Email: someone@example.com phone +440000000000\n"
+        "- PIN (gym entry + app + members area login): 31415926 (from welcome email)\n"
+        "- PAID 2026-01-01 £10.00, card ending 0000\n"
+    ))
+    assert quick.code_lookup("what's my FitHub pin number", root) == "Your FitHub PIN is 3 1 4 1 5 9 2 6."
+
+
+@pytest.mark.parametrize("q", ["what's my FitHub pin number", "what is my fit hub pin",
+                               "FITHUB PIN"])
+def test_code_lookup_finds_gym_pin(tmp_path, q) -> None:
+    from gateway import quick
+
+    assert quick.code_lookup(q, _secrets(tmp_path)) == "Your FitHub PIN is 1 3 5 7 9."
+
+
+def test_code_lookup_door_code_says_code(tmp_path) -> None:
+    from gateway import quick
+
+    assert quick.code_lookup("what's my home door code", _secrets(tmp_path)) == "Your Home code is 9 0 9 0."
+
+
+@pytest.mark.parametrize("q", [
+    "what's my github token pin",   # label names a token
+    "what's my wifi password code",  # label names a password
+    "what's my debit pin",          # payment section
+    "what is fithub's address",    # not a code question
+    "what's my netflix pin",        # no such entry
+])
+def test_code_lookup_refuses(tmp_path, q) -> None:
+    from gateway import quick
+
+    assert quick.code_lookup(q, _secrets(tmp_path)) is None
+
+
+def test_code_lookup_tie_returns_none(tmp_path) -> None:
+    from gateway import quick
+
+    root = _secrets(tmp_path, "## Gym\n- FitHub PIN: 1234\n- FitHub PIN: 5678\n")
+    assert quick.code_lookup("what's my fithub pin", root) is None
+
+
+def test_ask_code_answers_before_any_model(quick_env, tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A PIN question never reaches OpenRouter, the web CLIs or the brain."""
+    from gateway import quick
+
+    monkeypatch.setattr(quick, "_SECRETS_DIR", _secrets(tmp_path))
+
+    def boom(*a, **k):
+        raise AssertionError("no model or CLI may see a PIN question")
+
+    monkeypatch.setattr(quick, "_openrouter", boom)
+    monkeypatch.setattr(quick.subprocess, "run", boom)
+    _stub_brain(monkeypatch, boom)
+    result = asyncio.run(quick.ask("what's my FitHub pin number", codes=True))
+    assert (result.answer, result.route) == ("Your FitHub PIN is 1 3 5 7 9.", "vault")
+
+
+def test_agy_quota_error_starts_cooldown(monkeypatch: pytest.MonkeyPatch) -> None:
+    from gateway import quick
+
+    calls: list[int] = []
+
+    def fake_run(argv, **kwargs):
+        calls.append(1)
+        return subprocess.CompletedProcess(argv, 3, "", "RESOURCE_EXHAUSTED (code 429): Individual quota reached")
+
+    monkeypatch.setattr(quick, "_agy_down_until", 0.0)
+    monkeypatch.setattr(quick.subprocess, "run", fake_run)
+    assert quick._agy_answer("capital of chile") == (None, None)
+    assert quick._agy_answer("capital of chile") == (None, None)
+    assert len(calls) == 1, "second call must skip agy during the cooldown"
+
+
+def test_brain_with_notes_never_routes_to_pc_command(quick_env, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Notes mentioning 'Memory'/'spec' must not turn a question into the PC-specs command."""
+    from gateway import quick
+
+    monkeypatch.setattr(quick, "route_question", lambda q, hits: "brain")
+    monkeypatch.setattr(
+        quick, "retrieve",
+        lambda q, vault_root=None: (["Brain/Memory spec notes about the gym"], (1, 0)),
+    )
+    from mac.voice import brain
+
+    monkeypatch.setattr(brain, "reply", lambda *a, **k: "the PC is off")
+    monkeypatch.setattr(brain, "run_claude", lambda prompt, timeout_s: "Leg day is Monday.")
+    result = asyncio.run(quick.ask("which day is my leg day"))
+    assert result.answer == "Leg day is Monday."
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("build me a landing page", True),
+    ("Can you research flights to Riyadh", True),
+    ("Hey, Jarvis build a site", True),
+    ("Jarvis please research the KSA e-commerce law", True),
+    ("new task fix the inbox", True),
+    ("task: check my email", True),
+    ("check the weather", False),
+    ("find the capital of France", False),
+    ("show me my fithub pin", False),
+    ("task manager is slow", False),
+    ("remind me to call mom at 5", True),
+    ("what is my pin", False),
+    ("who founded nimbus", False),
+    ("tell me a joke", False),
+    ("how do I find the file", False),
+])
+def test_is_task(text, expected) -> None:
+    from gateway import quick
+
+    assert quick.is_task(text) is expected
+
+
+def test_retrieve_skips_syncthing_copies(tmp_path) -> None:
+    from gateway import quick
+
+    (tmp_path / ".stversions").mkdir()
+    (tmp_path / ".stversions" / "gym~20261102.md").write_text("gym schedule monday legs")
+    assert quick.retrieve("gym schedule", tmp_path) == ([], None)
+
+
+def test_ask_without_codes_flag_never_reads_secrets(quick_env, tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from gateway import quick
+
+    monkeypatch.setattr(quick, "_SECRETS_DIR", _secrets(tmp_path))
+    monkeypatch.setattr(quick, "code_lookup", lambda *a, **k: (_ for _ in ()).throw(AssertionError("read")))
+    monkeypatch.setattr(quick, "route_question", lambda q, hits: "brain")
+    _stub_brain(monkeypatch, lambda *a, **k: "no idea")
+    assert asyncio.run(quick.ask("what's my FitHub pin")).answer == "no idea"
+
+
+@pytest.mark.parametrize("line", ["- Google backup code: 13579000", "- iPhone passcode: 123456",
+                                  "- Alarm disarm PIN: 4455", "- SIM PIN: 2222"])
+def test_code_lookup_blocks_device_and_recovery_codes(tmp_path, line) -> None:
+    from gateway import quick
+
+    root = _secrets(tmp_path, f"## Misc\n{line}\n")
+    for q in ("google backup pin", "iphone passcode", "alarm disarm pin", "sim pin"):
+        assert quick.code_lookup(q, root) is None
+
+
+@pytest.mark.parametrize("q", ["what is my pin", "what's my pin number", "hey jarvis what's my pin",
+                               "read my pin please"])
+def test_bare_pin_means_default_subject(tmp_path, monkeypatch, q) -> None:
+    """Owner, 2026-11-02: 'pin' alone means the JARVIS_DEFAULT_CODE_SUBJECT PIN."""
+    from gateway import quick
+
+    monkeypatch.setattr(quick, "DEFAULT_CODE_SUBJECT", "FitHub")  # env-driven now
+    assert quick.code_lookup(q, _secrets(tmp_path)) == "Your FitHub PIN is 1 3 5 7 9."
+
+
+def test_bare_pin_without_default_subject_is_none(tmp_path, monkeypatch) -> None:
+    from gateway import quick
+
+    monkeypatch.setattr(quick, "DEFAULT_CODE_SUBJECT", "")
+    assert quick.code_lookup("what is my pin", _secrets(tmp_path)) is None
+
+
+def test_named_other_pin_does_not_fall_back(tmp_path) -> None:
+    from gateway import quick
+
+    assert quick.code_lookup("what's my netflix pin", _secrets(tmp_path)) is None
+
+
+def test_code_lookup_written_form(tmp_path) -> None:
+    from gateway import quick
+
+    assert quick.code_lookup("my pin", _secrets(tmp_path), spoken=False) == "FitHub PIN: 13579"

@@ -76,6 +76,8 @@
     position: absolute; inset: 0; background: #000; touch-action: none;
   }
   #vnc[hidden] { display: none; }
+  /* pinch zoom grows noVNC's canvas past #vnc; its screen div scrolls */
+  #vnc canvas { max-width: none; max-height: none; }
   /* ponytail: transparent shield over #vnc in cursor mode only — stops
      noVNC's native touch/mouse gestures from double-firing alongside the
      cursor-mode gestures; sits below #cursor (z-index 5), above the canvas. */
@@ -91,9 +93,9 @@
     position: fixed; top: 46px; left: 8px; right: 8px; z-index: 10;
     text-align: center; color: #aaa; font-size: 12px; pointer-events: none;
   }
-  /* Mini PC landscape = full screen: chrome hidden, #vnc fills the viewport,
-     so noVNC's ResizeObserver -> resizeSession sends one SetDesktopSize
-     (rfb.js debounces it 500 ms). Only ⌨ stays reachable, as a corner button. */
+  /* Mini PC landscape = full screen: chrome hidden, #vnc fills the viewport
+     and noVNC re-fits the whole desktop to it. Only ⌨ stays reachable, as a
+     corner button. */
   #kbd-fab {
     display: none; position: fixed; right: 12px; bottom: 12px; z-index: 10;
     width: 44px; height: 44px; border: 0; border-radius: 22px;
@@ -118,7 +120,7 @@
   <button type="button" data-t="windows"><span class="dot" id="dot-windows"></span>PC</button>
   <button type="button" data-t="minipc"><span class="dot" id="dot-minipc"></span>Mini PC</button>
 </div>
-<div id="vnc-hint" hidden>tap = click · long-press = right click · two fingers = scroll · ⌨ = keyboard</div>
+<div id="vnc-hint" hidden>tap = click · long-press = right click · two fingers = scroll · pinch = zoom · ⌨ = keyboard</div>
 <div id="banner"></div>
 <div id="wrap">
   <div id="cwrap"><canvas id="view" width="320" height="240"></canvas><div id="cursor" aria-hidden="true"><svg width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="M12 3v6M12 15v6M3 12h6M15 12h6" stroke="#111" stroke-width="5" stroke-linecap="round"/><path d="M12 3v6M12 15v6M3 12h6M15 12h6" stroke="#fff" stroke-width="2.5" stroke-linecap="round"/></svg></div></div>
@@ -169,14 +171,19 @@ var bannerEl = document.getElementById("banner");
 var t0 = new URLSearchParams(location.search).get("target");
 var target = t0 === "windows" ? "windows" : t0 === "minipc" ? "minipc" : "mac";
 var etag = null;          // last frame's ETag -> If-None-Match
-var objUrl = null;        // current frame's blob URL
 var stopped = false;      // set on 401: freeze the whole page
 var pcSleeping = false;   // true from sleep-tap fire until the status poll sees the PC back online
 var lastInput = 0;        // ms timestamp of last input POST -> fps boost
 var state = { mac: null, windows: null };
 var mods = [];            // sticky modifiers, consumed by the next key event
 
-function frameDelay() { return Date.now() - lastInput < 3000 ? 200 : 1000; }
+// Pause between pulls: back-to-back while the user is driving (the server's
+// capture + round trip already paces it), short when idle so changes the user
+// did not cause (a reply streaming in, a video) still show up quickly.
+function frameDelay() {
+  if (document.hidden) return 1000; // nobody watching: keep the capture cost low
+  return Date.now() - lastInput < 3000 ? 0 : 300;
+}
 
 function norm(e) {
   var r = canvas.getBoundingClientRect();
@@ -202,7 +209,9 @@ function expired() { showBanner(BANNER_EXPIRED, true); }
 function pullFrame() {
   if (target === "windows" && pcSleeping) return Promise.resolve(); // don't wake it back up
   var dpr = window.devicePixelRatio || 1;
-  var w = Math.min(1600, Math.max(320, Math.round(canvas.clientWidth * dpr)));
+  // Size from the space the frame can fill, not the canvas: the canvas starts
+  // at 320 px, so on a big window its own width never let the frame grow.
+  var w = Math.min(1600, Math.max(320, Math.round(fitView() * dpr)));
   var headers = {};
   if (etag) headers["If-None-Match"] = etag;
   return fetch("/screen/" + target + "/frame?w=" + w + "&q=55", { headers: headers, cache: "no-store" })
@@ -212,32 +221,57 @@ function pullFrame() {
       var et = res.headers.get("ETag");
       return res.blob().then(function (blob) {
         if (et) etag = et;
-        var u = URL.createObjectURL(blob);
-        var img = new Image();
-        img.onload = function () {
-          var dimsChanged = canvas.width !== img.naturalWidth || canvas.height !== img.naturalHeight;
-          canvas.width = img.naturalWidth;
-          canvas.height = img.naturalHeight;
+        // Draw without holding up the loop: the next pull starts while this
+        // frame decodes. seq drops a late decode that a newer frame beat.
+        var mine = ++frameSeq;
+        decodeFrame(blob).then(function (img) {
+          if (mine < drawnSeq) return closeFrame(img);
+          drawnSeq = mine;
+          var iw = img.naturalWidth || img.width, ih = img.naturalHeight || img.height;
+          var dimsChanged = canvas.width !== iw || canvas.height !== ih;
+          if (dimsChanged) { canvas.width = iw; canvas.height = ih; }
           ctx.drawImage(img, 0, 0);
+          closeFrame(img);
           if (dimsChanged) syncCursorToFrame();
-          if (objUrl) URL.revokeObjectURL(objUrl);
-          objUrl = u;
-        };
-        img.src = u;
+        }).catch(function () {});
       });
     })
     .catch(function () {});
 }
 
+var frameSeq = 0, drawnSeq = 0;
+// createImageBitmap decodes off the main thread; <img> is the fallback for
+// older WebKit. Either way the blob URL is freed once the frame is drawn.
+function decodeFrame(blob) {
+  if (window.createImageBitmap) return createImageBitmap(blob);
+  return new Promise(function (resolve, reject) {
+    var img = new Image();
+    var u = URL.createObjectURL(blob);
+    img.onload = function () { URL.revokeObjectURL(u); resolve(img); };
+    img.onerror = function () { URL.revokeObjectURL(u); reject(); };
+    img.src = u;
+  });
+}
+function closeFrame(img) { if (img.close) img.close(); }
+
+var loopTimer = null, pulling = false;
 function frameLoop() {
   if (stopped) return;
   if (target === "minipc") {
-    setTimeout(frameLoop, 1000); // noVNC owns the stream; no JPEG pulls
+    loopTimer = setTimeout(frameLoop, 1000); // noVNC owns the stream; no JPEG pulls
     return;
   }
+  pulling = true;
   pullFrame().then(function () {
-    setTimeout(frameLoop, frameDelay());
+    pulling = false;
+    loopTimer = setTimeout(frameLoop, frameDelay());
   });
+}
+// Input landed: pull now instead of sitting out the idle pause.
+function kickFrame() {
+  if (pulling || stopped) return;
+  clearTimeout(loopTimer);
+  frameLoop();
 }
 
 // --- input -----------------------------------------------------------------
@@ -249,7 +283,7 @@ function sendEvents(events) {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ events: events })
-  }).then(function (res) { if (res.status === 401) expired(); }).catch(function () {});
+  }).then(function (res) { if (res.status === 401) expired(); else kickFrame(); }).catch(function () {});
 }
 
 function takeMods() {
@@ -458,17 +492,27 @@ function frameSize() {
   return { w: canvas.width, h: canvas.height };
 }
 
+// Mini PC: noVNC's canvas, measured as drawn. The whole desktop is fitted
+// (resizeSession off), so it can be letterboxed inside #vnc, centred.
+function vncCanvas() {
+  return target === "minipc" && rfb && rfb._fbWidth ? vncEl.querySelector("canvas") : null;
+}
+
 function cursorScale() {
-  if (target === "minipc" && rfb && rfb._fbWidth)
-    return vncEl.getBoundingClientRect().width / rfb._fbWidth;
+  var cv = vncCanvas();
+  if (cv) return cv.getBoundingClientRect().width / rfb._fbWidth;
   return canvas.getBoundingClientRect().width / canvas.width;
 }
 
 function positionCursor() {
-  var s = cursorScale();
+  var s = cursorScale(), ox = 0, oy = 0, cv = vncCanvas();
+  if (cv) { // overlay is positioned in #vnc; add the letterbox offset
+    var r = cv.getBoundingClientRect(), v = vncEl.getBoundingClientRect();
+    ox = r.left - v.left; oy = r.top - v.top;
+  }
   // -12 = half the 24 px overlay, so the crosshair's centre sits on the point
   cursorEl.style.transform =
-    "translate(" + Math.round(cursor.x * s - 12) + "px," + Math.round(cursor.y * s - 12) + "px)";
+    "translate(" + Math.round(ox + cursor.x * s - 12) + "px," + Math.round(oy + cursor.y * s - 12) + "px)";
 }
 
 function saveCursorPos() {
@@ -479,7 +523,7 @@ function saveCursorPos() {
   } catch (err) {} // private mode can throw
 }
 
-// Mini PC: resizeSession changes the RFB framebuffer mid-session while the
+// Mini PC: the remote can change its resolution mid-session while the
 // cursor may still carry the old dims — rescale to the live frame so the
 // overlay and the real click point agree. No-op when dims are unchanged
 // (mac/windows canvas dims never change). Persists on change so a reload
@@ -490,9 +534,22 @@ function resyncCursor() {
   if (next !== cursor) { cursor = next; saveCursorPos(); positionCursor(); }
 }
 
+// Largest frame-shaped box inside #wrap (a desktop window, a phone): the
+// canvas fills it. Returns that box's CSS width.
+var wrapEl = document.getElementById("wrap");
+function fitView() {
+  var ratio = canvas.width / canvas.height;
+  var w = Math.max(1, Math.floor(Math.min(wrapEl.clientWidth, wrapEl.clientHeight * ratio)));
+  cursorWrap.style.width = w + "px";
+  cursorWrap.style.height = Math.floor(w / ratio) + "px";
+  return w;
+}
+window.addEventListener("resize", function () { fitView(); positionCursor(); });
+
 function syncCursorToFrame() {
   var d = frameSize();
   cursorWrap.style.aspectRatio = d.w + " / " + d.h;
+  fitView();
   var p = null;
   try {
     p = JSON.parse(sessionStorage.getItem("screen.cursorPos") || "null");
@@ -519,6 +576,7 @@ function applyCursorMode(on) {
   cursorBtn.setAttribute("aria-pressed", on ? "true" : "false");
   cancelCursorGesture();
   ptrs.clear(); pinchPrev = null; endGesture(); // no stale direct-mode state across a mid-gesture toggle
+  if (on) { vncZoomReset(); positionCursor(); } // cursor overlay math assumes the fit scale
 }
 
 function setCursorMode(on) {
@@ -598,9 +656,7 @@ function cursorCancel(e) {
 // until reload — cancel it when the page hides or pointer capture is lost.
 // Direct mode's pending long-press timer dies alongside (endGesture).
 // Same teardown path setTarget uses to close the RFB: a backgrounded page or
-// a closed tab must not hold the shared Xvnc desktop at phone size.
-// ponytail: the mini PC restore watcher (fable 2, 20 s with no client ->
-// 1920x1080) relies on this clean close to shrink the desktop back.
+// a closed tab must not keep the shared Xvnc session open.
 var hiddenClose = false; // hide/target-switch-triggered disconnect: suppress the 3 s auto-retry
 function disconnectVnc() {
   // flag only brackets the disconnect() call: covers a sync 'disconnect' event
@@ -675,7 +731,9 @@ function connectVnc() {
       location.host + "/screen/minipc/ws", { wsProtocols: ["binary"] });
     var myRfb = rfb; // this call's instance; a late event from a superseded one is a no-op below
     rfb.scaleViewport = true;
-    rfb.resizeSession = true;
+    // Off (owner 2026-11-06): show the whole 1920x1080 desktop like Mac/PC and
+    // pinch to zoom. Resizing the desktop to the phone left app windows cut off.
+    rfb.resizeSession = false;
     rfb.showDotCursor = true;
     rfb.addEventListener("connect", function () {
       vncUp = true;
@@ -688,6 +746,10 @@ function connectVnc() {
       vncCaption("connected");
       syncCursorToFrame();
       resyncCursor();
+      // noVNC re-fits the canvas on rotation / keyboard with no event to the
+      // page: redraw the crosshair whenever the drawn canvas changes size
+      if (window.ResizeObserver && vncEl.querySelector("canvas"))
+        new ResizeObserver(positionCursor).observe(vncEl.querySelector("canvas"));
     });
     rfb.addEventListener("disconnect", function () {
       if (rfb !== myRfb) return; // stale event from a superseded instance
@@ -737,12 +799,67 @@ shieldEl.addEventListener("pointercancel", cursorCancel);
 shieldEl.addEventListener("lostpointercapture", cursorCancel);
 shieldEl.addEventListener("contextmenu", function (e) { e.preventDefault(); });
 
+// DIRECT mode pinch = zoom the view on the phone, like the Mac/PC page zoom.
+// noVNC itself would send a pinch to the remote as Ctrl+wheel. Its gesture
+// events are dispatched on its canvas without bubbling, so a capture listener
+// on #vnc sees them first: pinch stops here, taps and two-finger scroll
+// (twodrag) still reach noVNC.
+// ponytail: rfb._display is semi-private noVNC (hash-pinned 1.3.0). Its scale
+// setter resizes the canvas, and noVNC's own click mapping (canvas rect, then
+// / scale) stays right at any zoom and scroll offset.
+var vncPinch = null;  // {s0, d0, fx, fy} while a pinch runs
+var vncFit = 0;       // noVNC's fit scale when the zoom began; 0 = not zoomed
+var vncSet = 0;       // last scale this code set; differs once noVNC re-fits
+var vncTouchC = null; // live two-finger centroid, client px
+
+function vncZoomReset() {
+  vncPinch = null;
+  if (vncFit && rfb) rfb.scaleViewport = true; // setter re-fits the view
+  vncFit = 0;
+}
+
+function onVncTouch(e) {
+  if (e.touches.length < 2) return;
+  var a = e.touches[0], b = e.touches[1];
+  vncTouchC = { x: (a.clientX + b.clientX) / 2, y: (a.clientY + b.clientY) / 2 };
+}
+vncEl.addEventListener("touchstart", onVncTouch, { capture: true, passive: true });
+vncEl.addEventListener("touchmove", onVncTouch, { capture: true, passive: true });
+
+function onVncGesture(e) {
+  var g = e.detail;
+  if (!g || g.type !== "pinch") return; // WebKit's own GestureEvent has a numeric detail
+  e.stopPropagation();
+  var disp = rfb && rfb._display, cv = vncEl.querySelector("canvas");
+  if (!disp || !cv || cursorMode) { vncPinch = null; return; }
+  var dist = Math.hypot(g.magnitudeX, g.magnitudeY);
+  if (e.type === "gesturestart") {
+    if (disp.scale !== vncSet) vncFit = 0; // noVNC re-fitted (rotation, resize, reconnect)
+    if (!vncFit) vncFit = disp.scale;
+    var r = cv.getBoundingClientRect();
+    vncPinch = { s0: disp.scale, d0: dist,
+      fx: (g.clientX - r.left) / disp.scale, fy: (g.clientY - r.top) / disp.scale };
+    return;
+  }
+  if (e.type === "gestureend" || !vncPinch) { vncPinch = null; return; }
+  var s = pinchScale(vncPinch.s0, vncPinch.d0, dist, vncFit);
+  if (s !== disp.scale) { disp.scale = s; vncSet = s; }
+  // keep the pinched point under the fingers; moving both fingers pans
+  var c = vncTouchC || { x: g.clientX, y: g.clientY };
+  var scr = cv.parentElement, r2 = cv.getBoundingClientRect();
+  scr.scrollLeft = focalScroll(scr.scrollLeft, r2.left, vncPinch.fx, s, c.x);
+  scr.scrollTop = focalScroll(scr.scrollTop, r2.top, vncPinch.fy, s, c.y);
+}
+["gesturestart", "gesturemove", "gestureend"].forEach(function (t) {
+  vncEl.addEventListener(t, onVncGesture, true);
+});
+
 function vncMouse(nx, ny, mask) {
   // ponytail: RFB.messages.pointerEvent is noVNC's wire encoder (static,
   // semi-private) — takes framebuffer pixel coords, no rescale. (rfb._sendMouse
   // would rescale them through display.absX()/absY(), right only at scale 1.)
   // VNC button mask: 1 left, 4 right, 8 wheel-up, 16 wheel-down. Coords are
-  // computed at send time — resizeSession changes _fbWidth mid-session.
+  // computed at send time — the remote can change _fbWidth mid-session.
   if (!rfb || !RFB || !RFB.messages || typeof RFB.messages.pointerEvent !== "function" || !rfb._fbWidth) return;
   RFB.messages.pointerEvent(rfb._sock, Math.round(nx * rfb._fbWidth), Math.round(ny * rfb._fbHeight), mask);
 }

@@ -36,6 +36,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from common.config import DEFAULT_VAULT_PATH, read_section
 from gateway.auth import require_bearer_any
 from mac.voice import brain as _brain
+from mac.voice import router as _voice_router
 
 router = APIRouter()
 
@@ -46,6 +47,9 @@ _executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="jarvis-quick")
 BRAIN_TIMEOUT_SECONDS = 15
 ROUTER_TIMEOUT_SECONDS = 5.0
 ANSWER_TIMEOUT_SECONDS = 20.0
+# agy out of quota fails in ~3 s on every call; skip it for a while instead.
+AGY_COOLDOWN_SECONDS = 1800
+_agy_down_until = 0.0
 WEB_TIMEOUT_SECONDS = 40  # shared deadline across both web attempts — total web time bounded to 40 s (iOS client waits 45 s)
 
 DEFAULT_QUICK_MODEL = "google/gemini-2.5-flash-lite"
@@ -67,7 +71,8 @@ ACTION_VERBS = ("open", "close", "launch", "start", "stop", "run", "play", "paus
                 "reboot", "lock", "unlock", "show", "take")
 
 _VAULT_ROOT = Path("~/Desktop/ObsidianVault").expanduser()
-_EXCLUDED_DIRS = frozenset({"Secrets", ".obsidian", ".trash"})
+# .stversions holds Syncthing copies of every note: duplicates crowd out the real hits.
+_EXCLUDED_DIRS = frozenset({"Secrets", ".obsidian", ".trash", ".stversions", ".git"})
 _SNIPPET_BUDGET = 2500
 _MAX_NOTES = 4
 _SNIPPET_CONTEXT_LINES = 4
@@ -82,6 +87,93 @@ STOPWORDS = frozenset({
     "there", "their", "this", "that", "these", "those", "with", "from", "your",
     "yours", "much", "many", "some", "such", "only", "also", "just", "very",
 })
+
+
+# Short numeric codes (gym door PIN, locker code) the owner keeps in Secrets/:
+# answered by a local, deterministic lookup, never an LLM (owner, 2026-11-02:
+# "what's my FitHub pin" must work). Only a digits-only value on a line whose
+# label says pin/passcode/code is ever spoken; lines naming a password, token,
+# key or secret are skipped outright.
+_CODE_Q_RE = re.compile(r"\b(?:pin|passcode|pass code|door code|access code|entry code)\b", re.IGNORECASE)
+_CODE_VALUE_RE = re.compile(r"\b(?:pin|passcode|code)\b[^0-9\n]{0,80}?(\d{4,10})\b(?!\S*[A-Za-z])", re.IGNORECASE)
+_NOT_A_CODE_RE = re.compile(
+    r"password|passwd|token|secret|api|key|otp|2fa|mfa|recovery|backup|verif|unlock|puk|"
+    r"sim\b|alarm|safe|iphone|ipad|phone|device|screen|laptop|mac\b|windows", re.IGNORECASE)
+# Payment codes stay unspoken even when only the section heading names them.
+_PAYMENT_RE = re.compile(r"bank|card|cvv|cvc|iban|visa|mastercard|amex|atm", re.IGNORECASE)
+_CODE_WORDS = frozenset({"pin", "pins", "passcode", "pass", "code", "codes", "door", "access",
+                         "entry", "number", "numbers", "num", "my", "me", "mine", "whats",
+                         "what", "s", "tell", "is", "the"})
+_SECRETS_DIR = _VAULT_ROOT / "Secrets"
+# Which entry a bare "my pin" means is deployment-private: env, else no default.
+DEFAULT_CODE_SUBJECT = os.environ.get("JARVIS_DEFAULT_CODE_SUBJECT", "")
+_FILLER_WORDS = frozenset({"hey", "jarvis", "please", "give", "read", "say", "know", "remind",
+                           "again", "out", "loud", "now", "you", "can", "could", "do", "i", "have",
+                           "need", "get", "want", "find", "show", "open", "new", "note", "write",
+                           "make", "put", "and", "in", "a", "it", "down", "save"})
+
+
+def _squash(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", text.lower())
+
+
+def code_lookup(q: str, secrets_dir: Path | None = None, spoken: bool = True) -> str | None:
+    """'what's my FitHub pin' -> 'Your FitHub PIN is 1 2 3 4.' from Secrets/*.md, else None.
+
+    spoken=False gives the written form for a note: 'FitHub PIN: 1234'.
+
+    No network, no model: the digits never leave this process except as the
+    reply. The subject is the line's label plus its `#` heading or `**title**`; a match needs
+    one subject word (>=3 letters, not a pin/stop word) inside the squashed
+    question, so 'fit hub' and 'fithub' both hit. Ties or no match -> None.
+    """
+    if not _CODE_Q_RE.search(q):
+        return None
+    # Owner, 2026-11-02: a bare "my pin" means the DEFAULT_CODE_SUBJECT PIN.
+    subject = [w for w in re.findall(r"[a-z]+", q.lower())
+               if w not in _CODE_WORDS and w not in STOPWORDS and w not in _FILLER_WORDS]
+    if not subject and DEFAULT_CODE_SUBJECT:
+        q = f"{q} {DEFAULT_CODE_SUBJECT}"
+    root = secrets_dir if secrets_dir is not None else _SECRETS_DIR
+    question = _squash(q)
+    best: tuple[int, str, str] | None = None  # (score, name as written, digits)
+    tie = False
+    for path in sorted(root.glob("*.md")):
+        try:
+            lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+        except OSError:
+            continue
+        heading = ""  # the nearest `#` heading or `**Bold title**` line above
+        for line in lines:
+            if line.lstrip().startswith("#"):
+                heading = line.strip("# ").strip()
+                continue
+            bold = re.match(r"\s*\*\*(.+?)\*\*", line)
+            if bold:
+                heading = bold.group(1)
+                continue
+            m = _CODE_VALUE_RE.search(line)
+            if (not m or _NOT_A_CODE_RE.search(line[: m.start(1)])
+                    or _PAYMENT_RE.search(f"{heading} {line[: m.start(1)]}")):
+                continue
+            # "FitHub" matches "fit hub" too: the question is squashed, the name is one word.
+            hits = [w for w in re.findall(r"[A-Za-z]+", f"{heading} {line[: m.start(1)]}")
+                    if len(w) >= 3 and w.lower() not in _CODE_WORDS
+                    and w.lower() not in STOPWORDS and w.lower() in question]
+            if not hits:
+                continue
+            score = sum(len(w) for w in hits)
+            if best is None or score > best[0]:
+                best, tie = (score, max(hits, key=len), m.group(1)), False
+            elif score == best[0] and m.group(1) != best[2]:
+                tie = True
+    if best is None or tie:
+        return None
+    kind = "PIN" if re.search(r"\bpin\b", q, re.IGNORECASE) else "code"
+    if not spoken:
+        return f"{best[1]} {kind}: {best[2]}"
+    digits = " ".join(best[2])  # digit by digit, so Siri never reads "four thousand..."
+    return f"Your {best[1]} {kind} is {digits}."
 
 
 @dataclass
@@ -109,6 +201,34 @@ def _ms(start: float) -> int:
 def _keywords(q: str) -> list[str]:
     """Content words of the question: ≥4 letters, function words dropped."""
     return [t for t in re.findall(r"[a-z0-9]+", q.lower()) if len(t) >= 4 and t not in STOPWORDS]
+
+
+# A spoken request that is work for a session, not a lookup (the Siri Shortcut
+# starts a router task for these; siri.py). Work verbs only: lookup verbs
+# (find, check, show, play) stay questions; "task: ..." forces a task.
+TASK_VERBS = frozenset({
+    "build", "fix", "make", "create", "write", "draft", "research", "plan", "review",
+    "deploy", "update", "remind", "schedule", "cancel", "reply", "analyze", "analyse",
+    "summarize", "summarise", "prepare", "organize", "organise", "clean", "delete",
+    "generate", "design", "investigate", "translate", "audit", "debug", "refactor",
+    "send", "email", "message", "book", "order", "install",
+})
+_POLITE_RE = re.compile(
+    r"^(?:(?:hey|ok|okay)\W*\s*)?(?:jarvis\W*\s*)?(?:(?:can|could|would|will) you\s+|please\s+|go\s+and\s+)*",
+    re.IGNORECASE,
+)
+_TASK_PREFIX_RE = re.compile(r"^(?:(?:new|start(?: a)?)\s+task\b|task\s*[:,\-])", re.IGNORECASE)
+
+
+def is_task(text: str) -> bool:
+    """'build me a landing page', 'can you research X', 'new task: …' → True; questions → False."""
+    if _CODE_Q_RE.search(text):
+        return False  # PIN/code questions stay on the local lookup
+    t = _POLITE_RE.sub("", text.strip())
+    if _TASK_PREFIX_RE.match(t):
+        return True
+    first = re.match(r"[a-z]+", t.lower())
+    return bool(first and first.group(0) in TASK_VERBS)
 
 
 def _is_action(q: str) -> bool:
@@ -415,6 +535,9 @@ def _agy_answer(q: str) -> tuple[str | None, str | None]:
     --print; --print-timeout is never passed (the subprocess timeout below
     is the cap). AGY_KIND=quick tags the call for usage accounting.
     """
+    global _agy_down_until
+    if time.monotonic() < _agy_down_until:
+        return None, None
     try:
         proc = subprocess.run(
             ["agy", "--dangerously-skip-permissions", "--print", _web_prompt(q)],
@@ -426,6 +549,8 @@ def _agy_answer(q: str) -> tuple[str | None, str | None]:
     except (OSError, subprocess.TimeoutExpired):
         return None, None
     if proc.returncode != 0:
+        if "RESOURCE_EXHAUSTED" in proc.stderr or "quota" in proc.stderr.lower():
+            _agy_down_until = time.monotonic() + AGY_COOLDOWN_SECONDS
         return None, None
     return _parse_cli_stdout(proc.stdout)
 
@@ -444,6 +569,7 @@ def _claude_web_answer(q: str, timeout_s: float = WEB_TIMEOUT_SECONDS) -> tuple[
         "--mcp-config", '{"mcpServers":{}}',
         "--strict-mcp-config",
         "--setting-sources", "",
+        "--no-session-persistence",
         "--append-system-prompt", TERSE_INSTRUCTION,
         "--max-turns", "3",
     ]
@@ -512,21 +638,24 @@ async def _brain_answer(
     if context:
         prompt = (f"{TERSE_INSTRUCTION} Answer from the notes when they contain the answer.\n"
                   f"Notes:\n{context}\n\nQuestion: {q}")
+    # brain.reply keyword-routes its whole input to PC commands; notes text
+    # ("Memory", "spec") made it answer "the PC is off". Only q may route.
+    brain_fn = _brain.run_claude if context and _voice_router.route(q) is None else _brain.reply
     try:
         text = await asyncio.wait_for(
             asyncio.get_running_loop().run_in_executor(
-                _executor, _brain.reply, prompt, BRAIN_TIMEOUT_SECONDS
+                _executor, brain_fn, prompt, BRAIN_TIMEOUT_SECONDS
             ),
             timeout=BRAIN_TIMEOUT_SECONDS,
         )
-        if _is_answer(q, str(text)):
+        if text and _is_answer(q, str(text)):  # run_claude returns None on timeout
             return QuickAnswer(str(text), "brain", _ms(start), None)
     except Exception:
         pass  # Timeout or any brain failure: the caller gets an answer, never a 500.
     return QuickAnswer(None, "brain", _ms(start), None)
 
 
-async def ask(q: str, brain: str = "auto") -> QuickAnswer:
+async def ask(q: str, brain: str = "auto", codes: bool = False) -> QuickAnswer:
     """Route one question vault → web → brain and answer it tersely.
 
     Two Jev-saving overrides run before the classifier: an imperative opener
@@ -536,6 +665,10 @@ async def ask(q: str, brain: str = "auto") -> QuickAnswer:
     """
     start = time.monotonic()
     skip = brain == "skip"
+    # codes=True only for a proven owner device (iOS app token, or siri.py's iPhone check).
+    code = await _offload(code_lookup, q) if codes else None
+    if code:
+        return QuickAnswer(code, "vault", _ms(start), None)
     # Action check on the RAW utterance, before any extraction — trailing
     # question clauses inside a command ("send riaz an email about what we
     # discussed") must not turn it into a lookup.
@@ -594,4 +727,4 @@ async def ask_endpoint(request: Request) -> dict:
         raise HTTPException(status_code=400, detail='expected JSON body {"q": "..."}')
     if brain_flag not in ("auto", "skip"):
         brain_flag = "auto"
-    return (await ask(q, brain_flag)).as_dict()
+    return (await ask(q, brain_flag, codes=True)).as_dict()

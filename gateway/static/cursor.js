@@ -9,6 +9,8 @@ var TAP_MS = 300;        // tap = hold at most this long...
 var TAP_DIST_CSS = 8;    // ...and move at most this far (CSS px)
 var LONGPRESS_MS = 500;  // held this long without moving -> right-click
 var SLEEP_CONFIRM_MS = 3000;  // Sleep button: second tap must land within this
+var ZOOM_MAX = 4;        // Mini PC pinch zoom: at most this many times the fit scale...
+var ZOOM_MIN_CAP = 2;    // ...but always up to 2x real pixels (a 1920 px desktop fits a phone at ~0.2)
 
 function initialCursor(frameW, frameH) {
   return { x: Math.round(frameW / 2), y: Math.round(frameH / 2), frameW: frameW, frameH: frameH };
@@ -26,7 +28,7 @@ function nextCursor(prev, dxCss, dyCss, gain, scale, frameW, frameH) {
   };
 }
 
-// Mini PC: resizeSession can change the RFB framebuffer mid-session while a
+// Mini PC: the remote can change its resolution mid-session while a
 // restored/moved cursor still carries the old dims — rescale the point
 // proportionally so the overlay and the real click point agree.
 function rescaleCursor(cursor, frameW, frameH) {
@@ -64,12 +66,28 @@ function sleepLabel(armed) {
   return armed ? "Confirm" : "Sleep";
 }
 
+// Mini PC pinch zoom. A pinch that began at display scale s0 with finger
+// spread d0 is now at spread d: the new scale, clamped to
+// fit .. max(ZOOM_MAX x fit, ZOOM_MIN_CAP).
+function pinchScale(s0, d0, d, fit) {
+  if (!(d0 > 0)) return s0;
+  return Math.min(Math.max(s0 * d / d0, fit), Math.max(fit * ZOOM_MAX, ZOOM_MIN_CAP));
+}
+
+// Scroll offset that puts frame point f (frame px) under client coordinate c,
+// given the canvas edge's client coordinate at the current scroll offset and
+// the display scale s. The browser clamps it to the scrollable range.
+function focalScroll(scroll, edge, f, s, c) {
+  return scroll + edge + f * s - c;
+}
+
 if (typeof module !== "undefined")
   module.exports = {
     initialCursor: initialCursor, nextCursor: nextCursor,
     rescaleCursor: rescaleCursor,
     classifyGesture: classifyGesture, clickPayload: clickPayload,
     sleepTap: sleepTap, sleepLabel: sleepLabel,
+    pinchScale: pinchScale, focalScroll: focalScroll, ZOOM_MAX: ZOOM_MAX, ZOOM_MIN_CAP: ZOOM_MIN_CAP,
     GAIN: GAIN, TAP_MS: TAP_MS, TAP_DIST_CSS: TAP_DIST_CSS,
     LONGPRESS_MS: LONGPRESS_MS, SLEEP_CONFIRM_MS: SLEEP_CONFIRM_MS
   };

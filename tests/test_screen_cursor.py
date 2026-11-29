@@ -43,6 +43,7 @@ CURSOR_JS = Path(__file__).resolve().parent.parent / "gateway" / "static" / "cur
 def fake_send_events(monkeypatch):
     calls: list[list[dict]] = []
     monkeypatch.setattr(mac_driver, "send_events", lambda events: calls.append(events))
+    monkeypatch.setattr(sys, "platform", "darwin")  # in-process Mac path; off macOS it 503s
     return calls
 
 
@@ -101,7 +102,7 @@ def test_cursor_math_and_gestures():
 @pytest.mark.skipif(shutil.which("node") is None, reason="node not on PATH")
 def test_rescale_cursor_tracks_frame_resize():
     """Mini PC S5: a cursor restored with stale frame dims rescales to the
-    live RFB framebuffer size (resizeSession can change it mid-session)."""
+    live RFB framebuffer size (the remote can change it mid-session)."""
     checks = [
         "c.rescaleCursor(null, 390, 748)",                               # null -> initial
         "c.rescaleCursor({x:250,y:277,frameW:500,frameH:553}, 500, 553)", # same dims: unchanged
@@ -147,6 +148,51 @@ def test_sleep_tap_two_tap_confirm():
     assert rearm == {"state": {"deadline": 5001}, "fire": False}  # past deadline: re-arm
     assert label == "Confirm|Sleep"
     assert window == 3000
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not on PATH")
+def test_pinch_zoom_math():
+    """Mini PC pinch zoom: scale follows the finger spread, clamped to
+    fit .. max(ZOOM_MAX x fit, 2x real px); the focal scroll keeps the pinched frame point
+    under the fingers."""
+    checks = [
+        "c.pinchScale(1, 100, 200, 1)",       # spread x2 -> 2x
+        "c.pinchScale(2, 100, 50, 1)",        # pinch in from 2x -> 1x
+        "c.pinchScale(1, 100, 50, 1)",        # below fit clamps to fit
+        "c.pinchScale(0.5, 100, 1000, 0.5)",  # above max clamps to 4 x fit
+        "c.pinchScale(1.5, 0, 200, 1)",       # zero start spread: unchanged
+        "c.pinchScale(0.2, 100, 10000, 0.2)", # 1920 px desktop on a phone: cap is 2x real px, not 4 x fit
+        # canvas edge at x=10 with scroll 0, frame px 100 at scale 2 sits at
+        # 210; fingers now at 150 -> scroll 60 puts it back under them
+        "c.focalScroll(0, 10, 100, 2, 150)",
+        "c.ZOOM_MAX",
+    ]
+    script = (
+        "const c = require(" + json.dumps(str(CURSOR_JS)) + ");\n"
+        + "\n".join(f"console.log(JSON.stringify({expr}));" for expr in checks)
+    )
+    out = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True)
+    lines = out.stdout.strip().splitlines()
+    assert len(lines) == len(checks), out.stderr
+    assert [json.loads(x) for x in lines] == [2, 1, 1, 2, 1.5, 2, 60, 4]
+
+
+def test_minipc_pinch_is_caught_before_novnc(gateway_server):
+    """Direct mode on the Mini PC: the page takes noVNC's pinch gesture in the
+    capture phase (zoom on the phone) instead of letting noVNC send Ctrl+wheel."""
+
+    async def run():
+        async with gateway_server() as base, httpx.AsyncClient(base_url=f"http://{base}") as http:
+            resp = await http.get("/screen", headers=IOS_AUTH_HEADER)
+            assert resp.status_code == 200, resp.text
+            body = resp.text
+            assert "vncEl.addEventListener(t, onVncGesture, true)" in body
+            assert 'g.type !== "pinch"' in body
+            assert "pinch = zoom" in body
+            assert "rfb.resizeSession = false" in body  # whole desktop, pinch to zoom
+            assert "function pinchScale" in body  # cursor.js inlined
+
+    asyncio.run(run())
 
 
 def test_cursor_payload_reaches_driver(gateway_server, fake_send_events):

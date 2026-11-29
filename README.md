@@ -29,3 +29,13 @@ No cloud. No paid APIs. Not for distribution.
 - the page now also controls the mini PC desktop over noVNC through the gateway (`gateway/vnc.py`); `gateway/screen.py`/`gateway/vnc.py` edits need `launchctl kickstart -k gui/$(id -u)/com.jarvis.companion.gateway` to take effect, while `screen.html` is live-reloaded
 - disable: set `SCREEN_CONTROL=0` and restart the gateway
 - smoke: `.venv/bin/python -m mac.screen.smoke`
+
+## Box deploy (Linux mini PC)
+
+The box runs the gateway from a checkout that tracks `origin/main` and only
+fast-forwards: on the box, `~/jarvis-gateway/scripts/deploy_box.sh` (fetch,
+`merge --ff-only`, pytest, restart `jarvis-gateway.service`, roll back on any
+failure). Box-private values live outside the repo: `.env` (0600), token files
+`~/.config/jarvis-gateway/<name>` (0600, owned by the service user), and
+systemd drop-ins (`MAC_GATEWAY_URL`, ntfy). After an env-only change, restart
+the unit by hand.

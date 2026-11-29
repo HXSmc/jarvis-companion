@@ -23,11 +23,13 @@ import logging
 import os
 import secrets
 import subprocess
+import sys
 import time
 import uuid
 from pathlib import Path
 from typing import Literal
 
+import httpx
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field, model_validator
@@ -52,6 +54,13 @@ CURSOR_JS = SCREEN_HTML.parent / "cursor.js"
 NOT_AUTHENTICATED = "not authenticated"
 SHARED_TOKEN_DETAIL = "shared token not valid for screen"
 PC_OFFLINE_DETAIL = "pc offline"
+MAC_OFFLINE_DETAIL = "mac offline"
+
+# Split deploy (gateway on the mini PC): the Quartz driver only runs on the Mac,
+# so target "mac" is forwarded to the Mac's own gateway at this URL with the
+# ios_token. Unset = this process runs on the Mac and drives it in-process.
+MAC_GATEWAY_ENV = "MAC_GATEWAY_URL"
+MAC_PROXY_TIMEOUT = httpx.Timeout(15.0, connect=5.0)
 
 SESSION_COOKIE = "screen_session"
 SESSION_MAX = 5
@@ -121,6 +130,98 @@ def _require(request: Request) -> str:
     return kind
 
 
+_insecure_mac_url_logged = False
+
+
+def _mac_gateway() -> str | None:
+    """The Mac gateway base URL, or None. Only an https:// URL counts: the
+    proxy sends the ios_token, which must never cross the network in clear.
+    Anything else is treated as unset, with one error log (never the URL)."""
+    url = os.environ.get(MAC_GATEWAY_ENV, "").rstrip("/")
+    if not url:
+        return None
+    if not url.startswith("https://"):
+        global _insecure_mac_url_logged
+        if not _insecure_mac_url_logged:
+            _insecure_mac_url_logged = True
+            logger.error("screen: %s must be https; ignoring it (treated as unset)", MAC_GATEWAY_ENV)
+        return None
+    return url
+
+
+MAC_OFFLINE_STATUS = {"target": "mac", "online": False, "tcc_ok": None, "display_asleep": None, "focus_lock": None}
+_offbox_logged = False
+
+
+def _require_local_mac() -> None:
+    """Gate the in-process Mac path (MAC_GATEWAY_URL unset) to macOS.
+
+    Off the Mac (the mini PC box with its MAC_GATEWAY_URL lost) importing the
+    Quartz driver raises OSError and `open -a` does not exist, so every such
+    call would 500. Fail loudly instead: 503 "mac offline", one error log.
+    """
+    if sys.platform == "darwin":
+        return
+    global _offbox_logged
+    if not _offbox_logged:
+        _offbox_logged = True
+        logger.error(
+            "screen: %s unset on a non-macOS host (%s); /screen/mac/* reports offline "
+            "until it points at the Mac gateway", MAC_GATEWAY_ENV, sys.platform,
+        )
+    raise HTTPException(status_code=503, detail=MAC_OFFLINE_DETAIL)
+
+
+def _local_mac_driver():
+    """The in-process Quartz driver, or 503 "mac offline" off macOS."""
+    _require_local_mac()
+    from mac.screen import driver
+    return driver
+
+
+_mac_http: httpx.AsyncClient | None = None
+
+
+def _mac_client() -> httpx.AsyncClient:
+    """Outbound client to the Mac gateway (tests swap in an ASGI transport here).
+
+    One shared keep-alive client: a fresh client per frame paid a new TLS
+    connection over the tailnet every pull (~260 ms/frame vs ~70 ms reused).
+    """
+    global _mac_http
+    if _mac_http is None or _mac_http.is_closed:
+        _mac_http = httpx.AsyncClient(timeout=MAC_PROXY_TIMEOUT)
+    return _mac_http
+
+
+async def _mac_forward(method: str, path: str, **kwargs) -> httpx.Response:
+    """Forward one /screen/mac/<path> call to the Mac gateway.
+
+    409/422/429 pass through with the Mac's detail; anything else that is not
+    a 200/304 (Mac down, auth mismatch, driver error) is 503 "mac offline".
+    The ios_token is never logged.
+    """
+    token = config.get_token(name="ios_token")
+    if not token:
+        raise HTTPException(status_code=503, detail=MAC_OFFLINE_DETAIL)
+    headers = {"Authorization": f"Bearer {token}", **kwargs.pop("headers", {})}
+    try:
+        resp = await _mac_client().request(method, f"{_mac_gateway()}/screen/mac/{path}", headers=headers, **kwargs)
+    except httpx.HTTPError as exc:
+        logger.warning("mac gateway unreachable: %s", type(exc).__name__)
+        raise HTTPException(status_code=503, detail=MAC_OFFLINE_DETAIL) from None
+    if resp.status_code in (200, 304):
+        return resp
+    if resp.status_code in (409, 422, 429):
+        try:
+            detail = resp.json().get("detail")
+        except ValueError:
+            detail = None
+        raise HTTPException(status_code=resp.status_code, detail=detail or MAC_OFFLINE_DETAIL)
+    logger.warning("mac gateway answered %d for %s", resp.status_code, path)
+    raise HTTPException(status_code=503, detail=MAC_OFFLINE_DETAIL)
+
+
 def _windows_online() -> None:
     if WINDOWS_ROLE not in roles():
         raise HTTPException(status_code=503, detail=PC_OFFLINE_DETAIL)
@@ -143,6 +244,10 @@ _Key = Literal[
     "return", "esc", "delete", "tab", "space", "up", "down", "left", "right",
     "home", "end", "pageup", "pagedown",
     "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12",
+    "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m",
+    "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z",
+    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
+    "-", "=", "[", "]", ";", "'", ",", ".", "/", "\\", "`",
 ]
 
 
@@ -158,9 +263,17 @@ class ScreenEvent(BaseModel):
     text: str | None = Field(default=None, max_length=100)
     key: _Key | None = None
     mods: list[Literal["cmd", "ctrl", "alt", "shift"]] = []
+    # Focus lock (mac only): refuse the event (409) unless this app/window has
+    # focus and, for pointer events, owns the element under the point.
+    require_app: str | None = Field(default=None, min_length=1, max_length=64)
+    require_window: str | None = Field(default=None, min_length=1, max_length=128)
 
     @model_validator(mode="after")
     def _fields_for_type(self) -> "ScreenEvent":
+        if self.require_window is not None and self.require_app is None:
+            raise ValueError("require_window needs require_app")
+        if self.type == "scroll" and self.require_app is not None and (self.x is None or self.y is None):
+            raise ValueError("a scroll with require_app needs x and y")
         if self.type in ("move", "tap", "dblclick", "right", "drag"):
             if self.x is None or self.y is None:
                 raise ValueError(f"{self.type} event requires x and y")
@@ -203,7 +316,10 @@ async def screen_page(request: Request, boot: str | None = Query(default=None)) 
         kind = _require(request)
     # Serve-time inline: cursor.js is spliced into the page's placeholder
     # script tag — one request, no extra route, no separate cacheable fetch.
-    response = HTMLResponse(SCREEN_HTML.read_text().replace("/*CURSOR_JS*/", CURSOR_JS.read_text()))
+    # frame-ancestors 'self': only the desktop page may frame it (ts.net is a
+    # public suffix, so a tailnet sibling counts as same-site for cookies).
+    response = HTMLResponse(SCREEN_HTML.read_text().replace("/*CURSOR_JS*/", CURSOR_JS.read_text()),
+                            headers={"Content-Security-Policy": "frame-ancestors 'self'"})
     if kind in ("bearer", "boot"):
         response.set_cookie(
             SESSION_COOKIE, _mint_session(),
@@ -279,16 +395,25 @@ async def screen_launch(request: Request, body: LaunchBody) -> dict:
 @router.get("/{target}/status")
 async def screen_status(request: Request, target: Target) -> dict:
     _require(request)
+    if target == "mac" and _mac_gateway():
+        try:
+            return (await _mac_forward("GET", "status")).json()
+        except HTTPException:
+            return dict(MAC_OFFLINE_STATUS)
     if target == "mac":
-        from mac.screen import driver
+        try:
+            driver = _local_mac_driver()
+        except HTTPException:
+            return dict(MAC_OFFLINE_STATUS)
         return {
             "target": "mac", "online": True,
             "tcc_ok": driver.tcc_ok(), "display_asleep": driver.display_asleep(),
+            "focus_lock": getattr(driver, "FOCUS_LOCK", False) is True,  # the box proxy checks this
         }
     if target == "minipc":
         from gateway.vnc import online
-        return {"target": "minipc", "online": await online(), "tcc_ok": None, "display_asleep": None}
-    return {"target": "windows", "online": WINDOWS_ROLE in roles(), "tcc_ok": None, "display_asleep": None}
+        return {"target": "minipc", "online": await online(), "tcc_ok": None, "display_asleep": None, "focus_lock": None}
+    return {"target": "windows", "online": WINDOWS_ROLE in roles(), "tcc_ok": None, "display_asleep": None, "focus_lock": None}
 
 
 @router.get("/{target}/frame")
@@ -301,9 +426,21 @@ async def screen_frame(
     _require(request)
     if target == "minipc":
         raise HTTPException(status_code=404, detail=MINIPC_VNC_DETAIL)
+    if target == "mac" and _mac_gateway():
+        # The Mac computes the ETag; pass If-None-Match through so 304s survive.
+        inm = request.headers.get("if-none-match")
+        async with _frame_locks[target]:
+            resp = await _mac_forward(
+                "GET", "frame", params={"w": w, "q": q},
+                headers={"If-None-Match": inm} if inm else {},
+            )
+        etag_headers = {"ETag": resp.headers["etag"]} if "etag" in resp.headers else {}
+        if resp.status_code == 304:
+            return Response(status_code=304, headers=etag_headers)
+        return Response(content=resp.content, media_type="image/jpeg", headers=etag_headers)
     async with _frame_locks[target]:
         if target == "mac":
-            from mac.screen import driver
+            driver = _local_mac_driver()
             jpeg, _, _ = await run_in_threadpool(driver.capture_jpeg, w, q)
         else:
             _windows_online()
@@ -317,19 +454,61 @@ async def screen_frame(
     return Response(content=jpeg, media_type="image/jpeg", headers={"ETag": etag})
 
 
+def _focus_mismatch_detail(exc) -> dict:
+    """409 body for a refused focus-locked batch. Never echoes a window title
+    (required or actual) — the frontmost app name is all the client gets."""
+    app = exc.frontmost_app
+    if app:
+        msg = f"Refused: {app} is focused, not the required app/window."
+    else:
+        msg = "Refused: could not read the focused app (check Accessibility permission)."
+    msg += f" Events before index {exc.index} already ran."
+    if exc.partial:
+        msg += f" Event {exc.index} was partially typed."
+    msg += f" Focus the required app and resend from index {exc.index}."
+    return {"error": "focus_mismatch", "frontmost_app": app, "refused_index": exc.index,
+            "events_run": exc.index, "partial": exc.partial, "message": msg}
+
+
+FOCUS_LOCK_UNSUPPORTED = {
+    "error": "focus_lock_unsupported",
+    "message": "The Mac gateway does not support require_app yet; nothing was sent.",
+}
+
+
 @router.post("/{target}/input")
 async def screen_input(request: Request, target: Target, body: InputBody) -> dict:
     _require(request)
     if target == "minipc":
         raise HTTPException(status_code=404, detail=MINIPC_VNC_DETAIL)
+    locked = any(e.require_app for e in body.events)
+    if target == "windows" and locked:
+        raise HTTPException(status_code=422, detail="require_app/require_window are only supported on target mac")
     if not _input_slot_available(target, len(body.events)):
         raise HTTPException(status_code=429, detail="too many input events")
     events = [event.model_dump() for event in body.events]
     # Audit trail: target, count, event types only — never coordinates or text.
     logger.info("screen input: %s %d events %s", target, len(events), [e["type"] for e in events])
-    if target == "mac":
-        from mac.screen import driver
-        await run_in_threadpool(driver.send_events, events)
+    if target == "mac" and _mac_gateway():
+        # An older Mac gateway silently drops require_* (pydantic ignores
+        # unknown fields) and would post unlocked: refuse unless it says it
+        # enforces the lock.
+        if locked:
+            try:
+                supported = (await _mac_forward("GET", "status")).json().get("focus_lock") is True
+            except (ValueError, AttributeError):  # not a JSON object: fail closed
+                raise HTTPException(status_code=503, detail=MAC_OFFLINE_DETAIL) from None
+            if not supported:
+                raise HTTPException(status_code=409, detail=FOCUS_LOCK_UNSUPPORTED)
+        await _mac_forward("POST", "input", json={"events": events})
+    elif target == "mac":
+        driver = _local_mac_driver()
+        if locked and getattr(driver, "FOCUS_LOCK", False) is not True:  # a driver that drops require_app
+            raise HTTPException(status_code=409, detail=FOCUS_LOCK_UNSUPPORTED)
+        try:
+            await run_in_threadpool(driver.send_events, events)
+        except driver.FocusMismatch as exc:
+            raise HTTPException(status_code=409, detail=_focus_mismatch_detail(exc)) from None
     else:
         _windows_online()
         reply = await agent_roundtrip(voice_router.request_envelope("screen_input", {"events": events}))
@@ -343,7 +522,10 @@ async def screen_open(request: Request, target: Target, body: OpenBody) -> dict:
     _require(request)
     if target == "minipc":
         raise HTTPException(status_code=404, detail=MINIPC_VNC_DETAIL)
-    if target == "mac":
+    if target == "mac" and _mac_gateway():
+        await _mac_forward("POST", "open", json=body.model_dump())
+    elif target == "mac":
+        _require_local_mac()
         proc = await run_in_threadpool(subprocess.run, ["open", "-a", body.name])
         if proc.returncode != 0:
             raise HTTPException(status_code=422, detail="app not found")
