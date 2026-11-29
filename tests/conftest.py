@@ -168,6 +168,14 @@ def isolate_home_chat(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_real_claude_cli(monkeypatch):
+    """The overlay's LeanSession (intent picker, answer tiers) spawns OVERLAY_CLAUDE_BIN or `claude`
+    from PATH. On a box with a logged-in claude that sent fixture text to the real model and left
+    haiku processes running; a test that needs a CLI sets its own fake (tests/fixtures)."""
+    monkeypatch.setenv("OVERLAY_CLAUDE_BIN", "/nonexistent/claude-blocked-in-tests")
+
+
+@pytest.fixture(autouse=True)
 def voice_auto_off(monkeypatch, tmp_path):
     """jfollow10a: every test runs with the voice switch OFF (commands ask, as at base) in its own
     0600 settings file; a test that needs full auto turns it on explicitly."""

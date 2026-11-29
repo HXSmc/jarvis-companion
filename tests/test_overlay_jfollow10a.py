@@ -864,6 +864,7 @@ def test_agent_cli_asks_the_host_for_every_bash_command(monkeypatch):
     """Mac live round 3: the CLI ran path-free read-only commands (echo, df -h, ls) itself, without a
     can_use_tool request, so the switch, the cmd_run row and the Confirm never applied to them. The
     overlay's agent sessions carry one fixed `ask` rule for Bash, so every Bash call reaches the host."""
+    monkeypatch.delenv("OVERLAY_CLAUDE_BIN", raising=False)  # Popen is stubbed below: the default argv
     seen = []
 
     class Proc:
