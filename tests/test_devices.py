@@ -183,3 +183,12 @@ def test_parse_fast_path_picks_device() -> None:
     """The full parse() fast path routes the spoken phrase to the device kind."""
     hit = intents.parse("turn on gaming mode on the PC")
     assert hit.kind == "device" and hit.arg == "winpc.gaming_mode_on"
+
+
+def test_long_or_unknown_id_is_never_echoed(monkeypatch: pytest.MonkeyPatch, devices_app, stubbed_token) -> None:
+    calls: list = []
+    monkeypatch.setattr(devices, "_exec", _stub_exec(calls))
+    assert _post_action(devices_app, TOKEN, {"id": "x" * 65}).status_code == 422
+    resp = _post_action(devices_app, TOKEN, {"id": "winpc.MARKER-not-an-action"})
+    assert resp.status_code == 404 and "MARKER" not in resp.text
+    assert calls == []

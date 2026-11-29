@@ -21,7 +21,7 @@ import logging
 import os
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from gateway.auth import require_bearer_any
 
@@ -67,7 +67,7 @@ async def run_action(action_id: str) -> dict:
     """
     entry = ACTIONS.get(action_id)
     if entry is None:
-        raise HTTPException(status_code=404, detail=f"unknown device action: {action_id}")
+        raise HTTPException(status_code=404, detail="unknown device action")  # never echo the input
     argv = [
         "ssh",
         "-o", f"ConnectTimeout={CONNECT_TIMEOUT_S}",
@@ -97,7 +97,7 @@ async def run_action(action_id: str) -> dict:
 
 
 class ActionBody(BaseModel):
-    id: str
+    id: str = Field(max_length=64)  # longest real id is 24 chars
 
 
 @router.post("/device/action", dependencies=[Depends(require_bearer_any("token", "ios_token"))])
