@@ -782,7 +782,9 @@ async def _send_to_session(session_id: str, msg_id: str, text: str, shown: str) 
             cards.record_message(session_id, shown, msg_id, "failed")
             raise _bad_gateway(exc)
         try:
-            data = await route(thread_id, f"{msg_id}-route", text, "card")
+            # Pinned: glm_thread_of only returns glm rows, and an unpinned route would use the
+            # router default (claude) with the glm summary carried over.
+            data = await route(thread_id, f"{msg_id}-route", text, "card", engine="glm")
         except RouterError as route_exc:
             cards.record_message(session_id, shown, msg_id, "failed")
             raise _bad_gateway(route_exc)
