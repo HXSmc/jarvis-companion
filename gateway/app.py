@@ -18,7 +18,7 @@ if _bind_host != HOST:
     print(f"[gateway] Refusing to bind non-loopback host: {_bind_host}", file=sys.stderr)
     raise SystemExit(1)
 
-app = FastAPI()
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)  # no route map on the tailnet
 
 
 @app.get("/health", dependencies=[Depends(require_bearer)])
