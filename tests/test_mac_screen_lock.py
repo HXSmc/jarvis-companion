@@ -22,6 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 DRIVER_PATH = Path(__file__).resolve().parent.parent / "mac" / "screen" / "driver.py"
 
 MOVED, LDOWN, LUP, RDOWN, RUP, DRAGGED = 5, 1, 2, 3, 4, 6
+MOD_KEYCODES = {"cmd": 55, "shift": 56, "alt": 58, "ctrl": 59}
 SAFARI, TERMINAL = ("Safari", 100), ("Terminal", 300)
 WARM = (0.0, 0.0)  # the driver's once-per-process AX warm-up hit-test
 
@@ -234,6 +235,8 @@ def assert_pairs(posted: list) -> None:
         elif desc[0] == "key" and desc[2]:
             assert held is None, posted
             held = ("key", desc[1])
+        elif desc[0] == "key" and desc[1] in MOD_KEYCODES.values() and held is None:
+            pass  # the flags-0 modifier release _key posts after a shortcut
         elif desc[0] == "key":
             assert held == ("key", desc[1]), posted
             held = None
@@ -244,6 +247,16 @@ def no_title_in(exc, *titles) -> None:
     dump = repr(exc) + str(exc) + repr(vars(exc))
     for title in titles:
         assert title not in dump
+
+
+def key_posts(code, mods) -> list:
+    """A key's down and up, then one flags-0 key-up per distinct modifier."""
+    return ([("key", code, True), ("key", code, False)]
+            + [("key", MOD_KEYCODES[m], False) for m in dict.fromkeys(mods)])
+
+
+def key_flags(mask, mods) -> list:
+    return [mask, mask] + [0] * len(dict.fromkeys(mods))
 
 
 def tap(x=0.5, y=0.5, **lock) -> dict:
@@ -484,20 +497,20 @@ def _golden() -> list:
     produced for ALL_TYPES; verified once against that driver file."""
     def mouse(kind, x, y, btn=0):
         d = ("mouse", kind, x, y, btn)
-        return [("new",) + d, ("post",) + d, ("release",) + d]
+        return [("new",) + d, ("flags", 0), ("post",) + d, ("release",) + d]
 
     def key(code, down, extra=()):
         d = ("key", code, down)
         return [("new",) + d, *extra, ("post",) + d, ("release",) + d, ("sleep", 0.02)]
 
     out = mouse(MOVED, 10.0, 20.0)
-    out += mouse(MOVED, 50.0, 50.0) + [("sleep", 0.15)] + mouse(LDOWN, 50.0, 50.0) + [("sleep", 0.05)]
+    out += mouse(MOVED, 50.0, 50.0) + [("sleep", 0.06)] + mouse(LDOWN, 50.0, 50.0) + [("sleep", 0.03)]
     out += mouse(LUP, 50.0, 50.0)
-    out += mouse(MOVED, 30.0, 30.0) + [("sleep", 0.15), ("new", "mouse", LDOWN, 30.0, 30.0, 0), ("field", 1, 2),
-                                         ("post", "mouse", LDOWN, 30.0, 30.0, 0),
-                                         ("release", "mouse", LDOWN, 30.0, 30.0, 0), ("sleep", 0.05)]
+    out += mouse(MOVED, 30.0, 30.0) + [("sleep", 0.06), ("new", "mouse", LDOWN, 30.0, 30.0, 0), ("flags", 0),
+                                         ("field", 1, 2), ("post", "mouse", LDOWN, 30.0, 30.0, 0),
+                                         ("release", "mouse", LDOWN, 30.0, 30.0, 0), ("sleep", 0.03)]
     out += mouse(LUP, 30.0, 30.0)
-    out += mouse(MOVED, 40.0, 40.0) + [("sleep", 0.15)] + mouse(RDOWN, 40.0, 40.0, 1) + [("sleep", 0.05)]
+    out += mouse(MOVED, 40.0, 40.0) + [("sleep", 0.06)] + mouse(RDOWN, 40.0, 40.0, 1) + [("sleep", 0.03)]
     out += mouse(RUP, 40.0, 40.0, 1)
     a, b = 0.1 * 100, (0.1 + 0.2) * 100  # same float arithmetic as to_points
     out += mouse(MOVED, a, a) + [("sleep", 0.1)] + mouse(LDOWN, a, a)
@@ -506,12 +519,13 @@ def _golden() -> list:
         out += mouse(DRAGGED, a + (b - a) * f, a + (b - a) * f) + [("sleep", 0.03)]
     out += mouse(DRAGGED, b, b) + mouse(LUP, b, b)
     s = ("scroll", 1, 2, 5, -3, 0)
-    out += [("new",) + s, ("post",) + s, ("release",) + s]
+    out += [("new",) + s, ("flags", 0), ("post",) + s, ("release",) + s]
     hi = "hi".encode("utf-16-le")
     # Flags are set on every key down AND up (0 for text): a NULL-source event
     # would otherwise inherit live modifiers (stuck Cmd turned typing into Cmd+char).
     out += key(0, True, [("flags", 0), ("unicode", 2, hi)]) + key(0, False, [("flags", 0), ("unicode", 2, hi)])
-    out += key(48, True, [("flags", 0x100000)]) + key(48, False, [("flags", 0x100000)])
+    out += key(48, True, [("flags", 0x100000)]) + key(48, False, [("flags", 0x100000)])[:-1]
+    out += key(55, False, [("flags", 0)])  # cmd released with flags 0 after the shortcut
     return out
 
 
@@ -887,9 +901,9 @@ def test_screenshot_denied_only_with_lock(load, key, mods):
         code, mask = mod.KEYCODES[key], 0
         for m in perm:
             mask |= mod._FLAG_MASKS[m]
-        assert mac.posted == [("key", code, True), ("key", code, False)], (key, perm)
+        assert mac.posted == key_posts(code, perm), (key, perm)
         assert_pairs(mac.posted)
-        assert [e[1] for e in mac.log if e[0] == "flags"] == [mask, mask], (key, perm)
+        assert [e[1] for e in mac.log if e[0] == "flags"] == key_flags(mask, perm), (key, perm)
 
 
 @pytest.mark.parametrize("key,mods", [
@@ -905,9 +919,9 @@ def test_near_miss_combos_still_post_with_lock(load, key, mods):
     code, mask = mod.KEYCODES[key], 0
     for m in mods:
         mask |= mod._FLAG_MASKS[m]
-    assert mac.posted == [("key", code, True), ("key", code, False)], (key, mods)
+    assert mac.posted == key_posts(code, mods), (key, mods)
     assert_pairs(mac.posted)
-    assert [e[1] for e in mac.log if e[0] == "flags"] == [mask, mask], (key, mods)
+    assert [e[1] for e in mac.log if e[0] == "flags"] == key_flags(mask, mods), (key, mods)
 
 
 def test_denied_shortcut_stops_batch_at_that_event(load):
@@ -966,7 +980,14 @@ def test_no_raw_keycode_or_modifier_key_path(load):
                     and isinstance(node.ctx, ast.Load)):
                 assert fn.name == "_key", fn.name
             if isinstance(node, ast.Attribute) and node.attr == "CGEventCreateKeyboardEvent":
-                assert fn.name in ("_key", "_type_text"), fn.name
+                assert fn.name == "_key_event", fn.name
+            if isinstance(node, ast.Name) and node.id == "_MOD_KEYCODES":
+                assert fn.name == "_key", fn.name
+            # a modifier keycode is only ever built as a flags-0 key-up (a release, never a press)
+            if (isinstance(node, ast.Call) and getattr(node.func, "id", None) == "_key_event"
+                    and isinstance(node.args[0], ast.Subscript)
+                    and getattr(node.args[0].value, "id", None) == "_MOD_KEYCODES"):
+                assert [ast.literal_eval(a) for a in node.args[1:]] == [False, 0], ast.dump(node)
 
 
 def test_shortcut_refusal_body(load):

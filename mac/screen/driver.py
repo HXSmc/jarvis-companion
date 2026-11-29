@@ -33,6 +33,12 @@ down releases at its checked start point). Those release posts are the
 only posts after a refusal; `_guarded_post` and `_post_release` are the only
 two places that call CGEventPost.
 
+Clean modifiers: every event comes from one private event source (never the
+live HID state) and carries explicit flags: mouse/scroll/text 0, a key its
+own mods only. After a key with mods the driver posts a flags-0 key-up for
+each modifier it pressed, so no Command outlives its shortcut (a stale one
+turned a Dock tap into Cmd+click = "Show in Finder").
+
 System shortcuts: `_key` refuses log out (cmd+shift+Q) and lock screen
 (ctrl+cmd+Q) always, and screenshots (cmd+shift+3/4/5) on a focus-locked
 event, before any event is built (ShortcutDenied); the match folds case,
@@ -44,6 +50,7 @@ Pure ctypes against macOS system frameworks — no pyobjc, no new deps.
 from __future__ import annotations
 
 import ctypes
+import logging
 import subprocess
 import threading
 import time
@@ -64,6 +71,7 @@ _LOCK = threading.Lock()
 _HALT = threading.Event()
 # Set by the CGEventPost doors; send_events reads it as the refusal's `partial`.
 _event_posted = False
+log = logging.getLogger(__name__)
 
 # --- extra prototypes (mouse/keyboard basics already set by mirroring) ---
 
@@ -121,6 +129,9 @@ AX.CGEventCreateScrollWheelEvent2.argtypes = [ctypes.c_void_p, ctypes.c_uint32,
 AX.CGEventSetIntegerValueField.argtypes = [ctypes.c_void_p, ctypes.c_uint32,
                                            ctypes.c_int64]
 AX.CGEventSetFlags.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+AX.CGEventSourceCreate.restype = ctypes.c_void_p
+AX.CGEventSourceCreate.argtypes = [ctypes.c_int32]
+AX.CGEventSourceSetLocalEventsSuppressionInterval.argtypes = [ctypes.c_void_p, ctypes.c_double]
 # Focus-lock probes (AXUIElement.h): AXError is int32, pid_t is int32, and
 # AXUIElementCopyElementAtPosition takes two `float` (not CGFloat) coordinates.
 AX.AXUIElementCreateSystemWide.restype = ctypes.c_void_p
@@ -142,6 +153,10 @@ kCGMouseEventClickState = 1  # dblclick sets this field to 2
 kCGScrollEventUnitLine = 1
 kCGImageAlphaPremultipliedLast = 1
 kCFNumberDoubleType = 6
+kCGEventSourceStatePrivate = -1
+# Click cadence: pointer settle after the move, then button hold.
+CLICK_SETTLE_S = 0.06
+CLICK_HOLD_S = 0.03
 
 # Full Quartz keycode table (HIToolbox Events.h) for the ScreenEvent `key`
 # literal set — written out, no ranges or comprehension tricks.
@@ -188,6 +203,8 @@ _FLAG_MASKS = {
     "alt": 0x80000,    # kCGEventFlagMaskAlternate
     "ctrl": 0x40000,   # kCGEventFlagMaskControl
 }
+# Left-hand modifier keycodes (HIToolbox Events.h), released after a shortcut.
+_MOD_KEYCODES = {"cmd": 55, "shift": 56, "alt": 58, "ctrl": 59}
 
 # System-wide; macOS acts on these whatever app is in front. Table order
 # matters: the first match names the refusal (ctrl+cmd+shift+Q -> log_out).
@@ -597,29 +614,63 @@ def _post(ev: dict, bounds: CGRect) -> None:
         raise ValueError(f"unknown event type {t!r}")
 
 
+_source_ref = None
+_source_tried = False
+
+
+def _source():
+    """The private event source every CGEventCreate* uses (created once, under
+    _LOCK): its events never copy the live HID modifier state. NULL only if
+    creation fails (logged once)."""
+    global _source_ref, _source_tried
+    if not _source_tried:
+        _source_tried = True
+        _source_ref = AX.CGEventSourceCreate(kCGEventSourceStatePrivate) or None
+        if _source_ref is None:
+            log.warning("CGEventSourceCreate(private) failed; using the NULL source")
+        else:  # the default 0.25 s would mute the Mac's own mouse after every post
+            AX.CGEventSourceSetLocalEventsSuppressionInterval(_source_ref, 0.0)
+    return _source_ref
+
+
+def _no_flags(cg):
+    AX.CGEventSetFlags(cg, 0)
+    return cg
+
+
+def _mouse_event(kind: int, p: CGPoint, button: int = 0):
+    """Every mouse event (move/down/up/dragged, both buttons): private source, flags 0."""
+    return _no_flags(AX.CGEventCreateMouseEvent(_source(), kind, p, button))
+
+
+def _key_event(keycode: int, down: bool, mask: int):
+    cg = AX.CGEventCreateKeyboardEvent(_source(), keycode, down)
+    AX.CGEventSetFlags(cg, mask)
+    return cg
+
+
 def _move(p: CGPoint, ev: dict | None = None) -> None:
-    cg = AX.CGEventCreateMouseEvent(None, kCGEventMouseMoved, p, 0)
-    _guarded_post(ev, cg, p)
+    _guarded_post(ev, _mouse_event(kCGEventMouseMoved, p), p)
 
 
 def _click(p: CGPoint, ev: dict | None = None, double: bool = False,
            right: bool = False) -> None:
-    """click() cadence from mirroring/driver: move, 0.15s, down, 0.05s, up —
-    but NO cursor-restore warp (screen control owns the pointer). Guarded
-    before the move and again before the down (focus can move in 0.15 s)."""
+    """Move, CLICK_SETTLE_S, down, CLICK_HOLD_S, up — NO cursor-restore warp
+    (screen control owns the pointer). Guarded before the move and again
+    before the down (focus can move while the pointer settles)."""
     _move(p, ev)
-    time.sleep(0.15)
+    time.sleep(CLICK_SETTLE_S)
     down_t, up_t = ((kCGEventRightMouseDown, kCGEventRightMouseUp) if right
                     else (kCGEventLeftMouseDown, kCGEventLeftMouseUp))
     btn = 1 if right else 0
-    down = AX.CGEventCreateMouseEvent(None, down_t, p, btn)
+    down = _mouse_event(down_t, p, btn)
     if double:
         AX.CGEventSetIntegerValueField(down, kCGMouseEventClickState, 2)
     _guarded_post(ev, down, p)
     try:
-        time.sleep(0.05)
+        time.sleep(CLICK_HOLD_S)
     finally:
-        _post_release(AX.CGEventCreateMouseEvent(None, up_t, p, btn))
+        _post_release(_mouse_event(up_t, p, btn))
 
 
 def _drag(p1: CGPoint, p2: CGPoint, ev: dict | None = None) -> None:
@@ -632,26 +683,25 @@ def _drag(p1: CGPoint, p2: CGPoint, ev: dict | None = None) -> None:
     _move(p1, ev)
     time.sleep(0.1)
     _guard(ev, p2)
-    down = AX.CGEventCreateMouseEvent(None, kCGEventLeftMouseDown, p1, 0)
-    _guarded_post(ev, down, p1)
+    _guarded_post(ev, _mouse_event(kCGEventLeftMouseDown, p1), p1)
     at = p1
     try:
         for i in range(1, 11):  # <= 10 intermediate drags, 0.03s apart
             f = i / 11
             q = CGPoint(p1.x + (p2.x - p1.x) * f, p1.y + (p2.y - p1.y) * f)
-            _guarded_post(None, AX.CGEventCreateMouseEvent(None, kCGEventLeftMouseDragged, q, 0))
+            _guarded_post(None, _mouse_event(kCGEventLeftMouseDragged, q))
             time.sleep(0.03)
-        _guarded_post(ev, AX.CGEventCreateMouseEvent(None, kCGEventLeftMouseDragged, p2, 0), p2)
+        _guarded_post(ev, _mouse_event(kCGEventLeftMouseDragged, p2), p2)
         at = p2
     finally:
-        _post_release(AX.CGEventCreateMouseEvent(None, kCGEventLeftMouseUp, at, 0))
+        _post_release(_mouse_event(kCGEventLeftMouseUp, at))
 
 
 def _scroll(dy: float, dx: float = 0.0, ev: dict | None = None,
             p: CGPoint | None = None) -> None:
-    cg = AX.CGEventCreateScrollWheelEvent2(None, kCGScrollEventUnitLine, 2,
+    cg = AX.CGEventCreateScrollWheelEvent2(_source(), kCGScrollEventUnitLine, 2,
                                            int(dy * 10), int(dx * 10), 0)
-    _guarded_post(ev, cg, p)
+    _guarded_post(ev, _no_flags(cg), p)
 
 
 def _type_text(text: str, ev: dict | None = None) -> None:
@@ -663,15 +713,13 @@ def _type_text(text: str, ev: dict | None = None) -> None:
         chunk = units[i:i + UNICODE_CHUNK * 2]
         buf = ctypes.create_string_buffer(chunk, len(chunk))
         n = len(chunk) // 2
-        down = AX.CGEventCreateKeyboardEvent(None, 0, True)
-        AX.CGEventSetFlags(down, 0)  # see _key: never inherit live modifiers
+        down = _key_event(0, True, 0)  # never inherit live modifiers
         AX.CGEventKeyboardSetUnicodeString(down, n, buf)
         _guarded_post(ev, down)
         try:
             time.sleep(0.02)
         finally:
-            up = AX.CGEventCreateKeyboardEvent(None, 0, False)
-            AX.CGEventSetFlags(up, 0)
+            up = _key_event(0, False, 0)
             AX.CGEventKeyboardSetUnicodeString(up, n, buf)
             _post_release(up)
         time.sleep(0.02)
@@ -684,15 +732,16 @@ def _key(key: str, mods: list[str], ev: dict | None = None) -> None:
     mask = 0
     for m in mods:
         mask |= _FLAG_MASKS[m]
-    down = AX.CGEventCreateKeyboardEvent(None, KEYCODES[key], True)
-    # A NULL-source event copies the live HID modifier state; a stuck
-    # Command there turned every typed char into Cmd+char (nothing typed).
-    AX.CGEventSetFlags(down, mask)
-    _guarded_post(ev, down)
+    # Explicit flags: a NULL-source event copies the live HID modifier state;
+    # a stuck Command there turned every typed char into Cmd+char.
+    _guarded_post(ev, _key_event(KEYCODES[key], True, mask))
+    # Only reached once the key-down posted: a refused key pressed nothing.
     try:
-        time.sleep(0.02)
+        try:
+            time.sleep(0.02)
+        finally:
+            _post_release(_key_event(KEYCODES[key], False, mask))
     finally:
-        up = AX.CGEventCreateKeyboardEvent(None, KEYCODES[key], False)
-        AX.CGEventSetFlags(up, mask)
-        _post_release(up)
+        for m in dict.fromkeys(mods):  # the up above still says "mods held"
+            _post_release(_key_event(_MOD_KEYCODES[m], False, 0))
     time.sleep(0.02)
