@@ -50,6 +50,7 @@ Pure ctypes against macOS system frameworks — no pyobjc, no new deps.
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import logging
 import subprocess
 import threading
@@ -96,6 +97,8 @@ CG.CGBitmapContextCreate.argtypes = [ctypes.c_void_p, ctypes.c_size_t,
 CG.CGContextDrawImage.argtypes = [ctypes.c_void_p, CGRect, ctypes.c_void_p]
 CG.CGBitmapContextCreateImage.restype = ctypes.c_void_p
 CG.CGBitmapContextCreateImage.argtypes = [ctypes.c_void_p]
+CG.CGBitmapContextGetData.restype = ctypes.c_void_p
+CG.CGBitmapContextGetData.argtypes = [ctypes.c_void_p]
 
 CF.CFRelease.argtypes = [ctypes.c_void_p]
 CF.CFDataCreateMutable.restype = ctypes.c_void_p
@@ -263,12 +266,13 @@ def _jpeg_bytes(img, q: int) -> tuple[bytes, int, int]:
         None, kCFNumberDoubleType, ctypes.byref(ctypes.c_double(q / 100.0))))
     opts = CF.CFDictionaryCreate(
         None, ctypes.byref(qual_key), ctypes.byref(qual_val), 1, None, None)
+    # The quality belongs to AddImage; CreateWithData's options are reserved (NULL).
     dest = IIO.CGImageDestinationCreateWithData(
-        data, _cfstr("public.jpeg"), 1, opts)
+        data, _cfstr("public.jpeg"), 1, None)
     try:
         if not dest:
             raise OSError("CGImageDestinationCreateWithData failed")
-        IIO.CGImageDestinationAddImage(dest, img, None)
+        IIO.CGImageDestinationAddImage(dest, img, opts)
         if not IIO.CGImageDestinationFinalize(dest):
             raise OSError("CGImageDestinationFinalize failed")
         n = CF.CFDataGetLength(data)
@@ -283,10 +287,16 @@ def _jpeg_bytes(img, q: int) -> tuple[bytes, int, int]:
         CF.CFRelease(data)  # bytes copied out via string_at above first
 
 
+# (w, q, sha1 of the scaled bitmap, (jpeg, w, h)) of the last capture; under _LOCK.
+_last_frame = None
+
+
 def capture_jpeg(w: int, q: int) -> tuple[bytes, int, int]:
     """Main display -> downscaled JPEG (bytes, out_w, out_h). Pixel space
     throughout (downscale via CGBitmapContext); wakes a sleeping display
-    first so the frame isn't the black one."""
+    first so the frame isn't the black one. An unchanged scaled bitmap at the
+    same (w, q) returns the previous JPEG without re-encoding."""
+    global _last_frame
     if display_asleep():
         subprocess.run(["caffeinate", "-u", "-t", "2"])
     with _LOCK:
@@ -305,15 +315,21 @@ def capture_jpeg(w: int, q: int) -> tuple[bytes, int, int]:
             raise OSError("CGBitmapContextCreate failed")
         CG.CGContextDrawImage(
             ctx, CGRect(CGPoint(0, 0), CGPoint(out_w, out_h)), img)
-        scaled = CG.CGBitmapContextCreateImage(ctx)
-        if not scaled:
-            raise OSError("CGBitmapContextCreateImage failed")
-        jpeg, jw, jh = _jpeg_bytes(scaled, q)
-        CF.CFRelease(scaled)
+        digest = hashlib.sha1(ctypes.string_at(
+            CG.CGBitmapContextGetData(ctx), out_h * out_w * 4)).digest()
+        if _last_frame and _last_frame[:3] == (w, q, digest):
+            frame = _last_frame[3]
+        else:
+            scaled = CG.CGBitmapContextCreateImage(ctx)
+            if not scaled:
+                raise OSError("CGBitmapContextCreateImage failed")
+            frame = _jpeg_bytes(scaled, q)
+            CF.CFRelease(scaled)
+            _last_frame = (w, q, digest, frame)
         CF.CFRelease(ctx)
         CF.CFRelease(cs)
         CF.CFRelease(img)
-        return jpeg, jw, jh
+        return frame
 
 
 class FocusMismatch(Exception):
