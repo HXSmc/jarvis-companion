@@ -19,6 +19,7 @@ import statistics
 import sys
 import threading
 import time
+import urllib.parse
 from pathlib import Path
 
 import httpx
@@ -27,6 +28,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from common import config  # noqa: E402
 
 TAP_TIMEOUT_S = 10
+LOOPBACK = {"127.0.0.1", "localhost", "::1"}
+
+
+def base_ok(base: str) -> bool:
+    """https anywhere, plain http only to loopback: the token never travels in clear."""
+    url = urllib.parse.urlsplit(base)
+    return url.scheme == "https" or (url.scheme == "http" and url.hostname in LOOPBACK)
 
 
 def frames(client: httpx.Client, base: str, args) -> str:
@@ -66,8 +74,11 @@ def tap(client: httpx.Client, base: str, args, token: str) -> str:
 
     worker = threading.Thread(target=post)
     worker.start()
-    while "sent" not in ack:
+    while "sent" not in ack and worker.is_alive():
         time.sleep(0.001)
+    if "sent" not in ack:
+        worker.join()
+        return f"{base} tap {x},{y} -> POST worker died before sending"
     pulls, changed_ms = 0, None
     while time.monotonic() - ack["sent"] < TAP_TIMEOUT_S:
         headers = {"If-None-Match": etag0} if etag0 else {}
@@ -91,6 +102,11 @@ def main(argv=None) -> int:
     ap.add_argument("--no-etag", action="store_true")
     ap.add_argument("--tap", metavar="X,Y", help="normalized point: time one tap to its first changed frame")
     args = ap.parse_args(argv)
+    bad = [b for b in args.base if not base_ok(b)]
+    if bad:
+        print(f"refusing non-https --base (http is allowed only for loopback): {', '.join(bad)}",
+              file=sys.stderr)
+        return 2
     token = config.get_token(name="ios_token")
     if not token:
         print("no ios_token in the vault", file=sys.stderr)

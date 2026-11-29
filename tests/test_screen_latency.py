@@ -7,6 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 import screen_latency  # noqa: E402
@@ -38,3 +39,26 @@ def test_no_etag_never_sends_if_none_match():
     line = screen_latency.frames(gateway(seen), "http://gw", args)
     assert "304" not in line
     assert not any("if-none-match" in r.headers for r in seen)
+
+
+def test_non_https_base_refused_before_the_token_is_read(monkeypatch, capsys):
+    monkeypatch.setattr(screen_latency.config, "get_token", lambda **k: pytest.fail("token read"))
+    assert screen_latency.main(["--base", "https://gw", "--base", "http://gw.example"]) == 2
+    assert "http://gw.example" in capsys.readouterr().err
+
+
+def test_base_ok_allows_https_and_loopback_http_only():
+    ok = ["https://gw", "http://127.0.0.1:8790", "http://localhost:8790", "http://[::1]:8790"]
+    bad = ["http://gw", "http://127.0.0.2", "ftp://localhost", "gw:8790"]
+    assert all(map(screen_latency.base_ok, ok)) and not any(map(screen_latency.base_ok, bad))
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")  # the death is the point
+def test_tap_reports_a_worker_that_died_before_sending(monkeypatch):
+    def boom(*a, **k):
+        raise OSError("no client")
+    seen: list = []
+    client = gateway(seen)
+    monkeypatch.setattr(screen_latency.httpx, "Client", boom)
+    args = SimpleNamespace(tap="0.5,0.5", w=786, q=55)
+    assert "died before sending" in screen_latency.tap(client, "http://gw", args, "T0K")
