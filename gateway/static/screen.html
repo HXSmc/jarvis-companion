@@ -208,7 +208,8 @@ function expired() { showBanner(BANNER_EXPIRED, true); }
 // --- frame loop ------------------------------------------------------------
 function pullFrame() {
   if (target === "windows" && pcSleeping) return Promise.resolve(); // don't wake it back up
-  var dpr = window.devicePixelRatio || 1;
+  // The canvas has no zoom: past 2x the extra pixels are not visible, only slower.
+  var dpr = Math.min(window.devicePixelRatio || 1, 2);
   // Size from the space the frame can fill, not the canvas: the canvas starts
   // at 320 px, so on a big window its own width never let the frame grow.
   var w = Math.min(1600, Math.max(320, Math.round(fitView() * dpr)));
@@ -255,6 +256,7 @@ function decodeFrame(blob) {
 function closeFrame(img) { if (img.close) img.close(); }
 
 var loopTimer = null, pulling = false;
+var pullAgain = false;    // input landed mid-pull: that pull may predate it
 function frameLoop() {
   if (stopped) return;
   if (target === "minipc") {
@@ -264,12 +266,14 @@ function frameLoop() {
   pulling = true;
   pullFrame().then(function () {
     pulling = false;
+    if (pullAgain) { pullAgain = false; return frameLoop(); }
     loopTimer = setTimeout(frameLoop, frameDelay());
   });
 }
 // Input landed: pull now instead of sitting out the idle pause.
 function kickFrame() {
-  if (pulling || stopped) return;
+  if (stopped) return;
+  if (pulling) { pullAgain = true; return; }
   clearTimeout(loopTimer);
   frameLoop();
 }
