@@ -171,6 +171,11 @@ async def _followup_of_last(text: str) -> dict | None:
     return None
 
 
+def _forget_turn() -> None:
+    global _last_turn
+    _last_turn = None
+
+
 def _remember_turn(thread_id: str, prior: dict | None, text: str, out: dict) -> None:
     global _last_turn
     reply = str(out.get("reply") or "")
@@ -347,7 +352,10 @@ async def siri_hey(request: Request, authorization: str | None = Header(default=
     # Quick-ask prefixes: delegate to the terse /ask pipeline (never a brain slot).
     stripped = text.strip()
     quick_match = _QUICK_PREFIX_RE.match(stripped)
-    if quick_match:
+    # A named non-Claude engine (glm, inkling, unknown, malformed): the text goes to the
+    # router with that engine or nowhere. quick.ask may use claude/agy/OpenRouter.
+    claude_ok = central.may_send_to_claude(engine or "claude")
+    if quick_match and claude_ok:
         try:
             answer = (await quick.ask(stripped[quick_match.end():])).answer
         except Exception:
@@ -394,6 +402,10 @@ async def siri_hey(request: Request, authorization: str | None = Header(default=
             body = found.group(1).strip() if found else None
         if body:
             return {"reply": "Done, I made a note.", "note": body}
+    if not is_phone and not claude_ok:
+        # The Shortcut never reaches the router with an engine; refuse rather than
+        # hand the text to quick.ask or the default-engine task path.
+        raise HTTPException(status_code=400, detail="engine needs the app")
     if not is_phone and quick.is_task(stripped) and await _from_owner_iphone(request):
         if not (_THREAD_RE.fullmatch(thread_id) and _THREAD_RE.fullmatch(msg_id)):
             raise HTTPException(status_code=400, detail="invalid thread_id or msg_id")
@@ -423,6 +435,12 @@ async def siri_hey(request: Request, authorization: str | None = Header(default=
         # "New session" (app toggle) never joins the last chat: fresh thread, new_only.
         if client_thread or new_session:
             return await _router_reply(text, thread_id, msg_id, engine=engine, new_session=new_session)
+        # A non-Claude engine (glm, inkling, ...): its words never go to the Haiku follow-up
+        # check, and its turn is not remembered, so a later Claude turn never carries it either.
+        # No engine named = the router's default, claude.
+        if not claude_ok:
+            _forget_turn()
+            return await _router_reply(text, thread_id, msg_id, engine=engine)
         started = time.monotonic()
         prior = await _followup_of_last(stripped)
         routed = text
@@ -434,5 +452,10 @@ async def siri_hey(request: Request, authorization: str | None = Header(default=
         # The app gives up at 30 s: the follow-up check comes out of the router's wait.
         left = max(1.0, ROUTER_TIMEOUT_SECONDS - (time.monotonic() - started))
         out = await _router_reply(routed, thread_id, msg_id, timeout=left, engine=engine)
-        _remember_turn(thread_id, prior, stripped, out)
+        # The router may join a default-engine turn to a glm/inkling session: remember the
+        # turn (for the next Haiku follow-up check) only when it stayed with Claude.
+        if central.may_send_to_claude(out.get("kind") or "claude"):
+            _remember_turn(thread_id, prior, stripped, out)
+        else:
+            _forget_turn()
         return out

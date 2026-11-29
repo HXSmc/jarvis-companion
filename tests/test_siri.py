@@ -432,7 +432,10 @@ def test_shared_token_engine_never_reaches_router(
 
     calls = _spy_route(monkeypatch)
 
+    asked: list[str] = []
+
     async def fake_ask(q: str, brain: str = "auto", **_kw) -> quick.QuickAnswer:
+        asked.append(q)
         return quick.QuickAnswer("Paris", "web", 10, "agy")
 
     monkeypatch.setattr(quick, "ask", fake_ask)
@@ -440,9 +443,10 @@ def test_shared_token_engine_never_reaches_router(
 
     resp = _post_fields(stubbed_token, {"engine": "glm"})
 
-    assert resp.status_code == 200
-    assert resp.json() == {"reply": "Paris"}
-    assert calls == []
+    # 2026-11-29: a named glm/inkling turn never goes to quick.ask (Claude/agy/OpenRouter).
+    assert resp.status_code == 400
+    assert resp.json() == {"detail": "engine needs the app"}
+    assert calls == [] and asked == []
 
 
 def test_new_session_skips_followup_of_last_chat(

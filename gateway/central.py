@@ -504,6 +504,17 @@ def _run_claude_plain(prompt: str, timeout_s: float, system: str = PLAIN_INSTRUC
     return proc.stdout.strip() or None
 
 
+# Only Claude's own sessions may have their text sent to Claude (the Haiku recap,
+# the Siri follow-up check). glm, inkling, any engine this list does not name,
+# a row with no engine, and any row the router marks local_only never are:
+# the owner picked a non-Claude engine so that text stays off Anthropic.
+CLAUDE_TEXT_ENGINES = frozenset({"claude"})
+
+
+def may_send_to_claude(engine: object, local_only: object = False) -> bool:
+    return isinstance(engine, str) and engine in CLAUDE_TEXT_ENGINES and not local_only
+
+
 def _generate_plain(session: dict) -> dict | None:
     """Blocking: one `claude -p` call -> {"doing", "recap"}; None when unusable."""
     facts = "\n".join(
@@ -676,6 +687,8 @@ async def sessions() -> list[dict]:
         session = _session(item, state["plain"], now, card_state)
         if not _cleared(session, cleared_before):
             out.append(session)
+            if not may_send_to_claude(item.get("engine"), item.get("local_only")):
+                continue  # no Haiku recap: the card keeps the session's own words (cards.card_for)
             picked = _pick(item, _SESSION_KEYS)
             picked["phase"] = session["phase"]
             ts = _parse_ts(session.get("last_activity_at"))

@@ -266,7 +266,7 @@ def crossroads(prev: dict[str, tuple], sessions: list[dict], now: float | None =
                 out.append(("attention", f"Needs attention: {title}", reason or summary or "It looks stuck.", sid))
             elif health == "failed" and before[1] != "failed":
                 out.append(("failed", f"Failed: {title}", summary or "It stopped with an error.", sid))
-            elif state == "done" and before[0] != "done" and s.get("engine") == "glm":
+            elif state == "done" and before[0] != "done" and s.get("engine") in ("glm", "inkling"):
                 out.append(("done", f"Done: {title}", summary or "Finished. Open the chat to see the result.", sid))
         elif before[0] == "running" and state == "idle" and before[2] is not None and now - before[2] >= DONE_MIN_RUN_SECONDS:
             device = str(s.get("device") or "")

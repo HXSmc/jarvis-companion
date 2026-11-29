@@ -29,12 +29,12 @@ watchdog_available = False
 WATCHDOG = {"last_sweep_at": "2026-10-16T10:00:00Z", "sweep_errors_last_hour": 0, "alerts": []}
 
 SESSIONS = [
-    {"session_id": "s-run", "kind": "claude", "title": "Fix login", "state": "running",
+    {"session_id": "s-run", "kind": "claude", "engine": "claude", "title": "Fix login", "state": "running",
      "cwd": "/home/user/work/app", "updated_at": "2026-10-15T10:00:00Z",
      "project": "app", "task": "Fix login bug", "summary": "Patching auth", "phase": "in_progress"},
-    {"session_id": "s-ask", "kind": "claude", "title": "Deploy", "state": "needs_input",
+    {"session_id": "s-ask", "kind": "claude", "engine": "claude", "title": "Deploy", "state": "needs_input",
      "cwd": "/home/user/work/site", "updated_at": "2026-10-15T09:00:00Z", "internal": "x"},
-    {"session_id": "s-done", "kind": "glm", "title": "Notes", "state": "done",
+    {"session_id": "s-done", "kind": "glm", "engine": "glm", "title": "Notes", "state": "done",
      "cwd": "/home/user/notes", "updated_at": "2026-10-15T08:00:00Z"},
 ]
 

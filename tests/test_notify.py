@@ -128,6 +128,14 @@ def test_router_done_is_task_dones_job_except_glm():
     assert out == [("done", "Done: Fix bug", "Which option?", "g1")]
 
 
+def test_router_done_notifies_for_inkling_like_glm():
+    """inkling is local like glm: no Claude-side done notice, so the gateway sends it."""
+    prev: dict = {}
+    notify.crossroads(prev, [_s("i1", engine="inkling")])
+    out = notify.crossroads(prev, [_s("i1", state="done", health="done", engine="inkling")])
+    assert out == [("done", "Done: Fix bug", "Which option?", "i1")]
+
+
 def test_hook_session_turn_end_is_done_after_a_minute():
     mac = {"spawned_by": "unknown", "device": "Mac"}
     prev: dict = {}
