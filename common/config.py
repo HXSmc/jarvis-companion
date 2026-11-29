@@ -1,10 +1,12 @@
-"""Shared config: gateway port constant and bearer-token loading from the Secrets vault."""
+"""Shared config: gateway port constant and bearer-token loading (per-name token files
+on a box deploy, else the Secrets vault)."""
 
 from __future__ import annotations
 
 import logging
 import os
 import re
+import stat
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -78,35 +80,64 @@ def read_section(path: str, heading: str = SECTION_HEADING) -> dict[str, str] | 
     return section
 
 
-# box-deploy (2026-11-29 rebuild): with no explicit path, a token is read from its own
-# 0600 file (written by the hub), never from the vault. Callers already fail closed on None.
+# box-deploy (2026-11-29 rebuild): when SECRETS_DIR exists (the box), a token with no
+# explicit path is read from its own 0600 file (written by the hub), never from the vault.
+# Without that dir (a Mac running main) get_token keeps the legacy vault read.
+# Callers already fail closed on None.
 SECRETS_DIR = "~/.config/jarvis-gateway"
 SECRET_FILES = {"MINIPC_ROUTER_TOKEN": "~/.config/minipc-router/token"}
 
+# get_token runs per request: each name's failure is logged once per process.
+_box_token_logged: set[str] = set()
+
+
+def _log_box_token_once(name: str, msg: str, *args) -> None:
+    if name not in _box_token_logged:
+        _box_token_logged.add(name)
+        logger.error(msg, *args)
+
 
 def get_box_token(name: str) -> str | None:
+    """Read token `name` from its own file. None (fail closed) when the file is
+    missing, a symlink, not a regular file, not owned by this user, or readable
+    by group/other. Never logs the value."""
     if not re.fullmatch(r"[A-Za-z0-9_]+", name):
         return None
     path = os.path.expanduser(SECRET_FILES.get(name) or os.path.join(SECRETS_DIR, name))
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            value = f.read().strip()
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
     except OSError:
-        logger.error("get_token: token file not readable: %s", path)
+        _log_box_token_once(name, "get_token: token file not readable (missing or a symlink): %s", path)
         return None
+    with os.fdopen(fd, "r", encoding="utf-8") as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077:
+            _log_box_token_once(name, "get_token: refusing token file (want a regular 0600 file owned by this user): %s", path)
+            return None
+        try:
+            value = f.read().strip()
+        except (OSError, UnicodeDecodeError):
+            _log_box_token_once(name, "get_token: token file not readable: %s", path)
+            return None
     return value or None
 
 
 def get_token(path: str | None = None, name: str = "token") -> str | None:
-    """Read a bearer token from the vault markdown file at runtime.
+    """Read a bearer token at runtime.
 
-    Finds the `## Jarvis Companion` section and returns the value of its
-    `<name>: <value>` line (`token:` by default — the shared token; `ios_token:`
-    for the phone-only token). Returns None on failure, logging which part was
-    missing (file or token line) — never the value itself.
+    With no `path` and SECRETS_DIR present as a directory (the box), the token
+    comes only from its own file (get_box_token); a missing or unsafe file is
+    None, never a vault fallback. Otherwise (`path` given, or no SECRETS_DIR,
+    e.g. a Mac running main) it reads the vault markdown at `path` (default
+    DEFAULT_VAULT_PATH): the `## Jarvis Companion` section's `<name>: <value>`
+    line (`token:` by default — the shared token; `ios_token:` for the
+    phone-only token). Returns None on failure, logging which part was missing
+    (file or token line) — never the value itself.
     """
     if path is None:
-        return get_box_token(name)
+        if os.path.isdir(os.path.expanduser(SECRETS_DIR)):
+            return get_box_token(name)
+        path = DEFAULT_VAULT_PATH
     vault = os.path.expanduser(path)
     section = read_section(vault)
     if section is None:  # unreadable file — already logged by read_section

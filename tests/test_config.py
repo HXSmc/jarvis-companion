@@ -7,6 +7,8 @@ WS auth), and the missing/empty-line failures.
 
 from __future__ import annotations
 
+import logging
+import os
 import sys
 from pathlib import Path
 
@@ -95,15 +97,66 @@ def test_ios_token_and_token_do_not_shadow_each_other(tmp_path):
     assert config.get_token(path=path, name="ios_token") == IOS_TOKEN
 
 
+def _box(tmp_path, monkeypatch):
+    """A box: SECRETS_DIR exists; a vault with real-looking lines sits at the default path."""
+    secrets_dir = tmp_path / "secrets"
+    secrets_dir.mkdir()
+    monkeypatch.setattr(config, "SECRETS_DIR", str(secrets_dir))
+    monkeypatch.setattr(config, "SECRET_FILES", {"MINIPC_ROUTER_TOKEN": str(tmp_path / "router_token")})
+    monkeypatch.setattr(config, "DEFAULT_VAULT_PATH", _vault(tmp_path, VAULT_FIXTURE))
+    monkeypatch.setattr(config, "_box_token_logged", set())
+    return secrets_dir
+
+
+def _secret(path: Path, value: str, mode: int = 0o600) -> Path:
+    path.write_text(value)
+    path.chmod(mode)
+    return path
+
+
 def test_box_token_files_not_vault(tmp_path, monkeypatch):
-    """box-deploy: no path -> one file per name; the router token has its own file."""
-    (tmp_path / "token").write_text("shared-x\n")
-    router = tmp_path / "router_token"
-    router.write_text("router-y\n")
-    monkeypatch.setattr(config, "SECRETS_DIR", str(tmp_path))
-    monkeypatch.setattr(config, "SECRET_FILES", {"MINIPC_ROUTER_TOKEN": str(router)})
-    monkeypatch.setattr(config, "DEFAULT_VAULT_PATH", str(tmp_path / "vault-must-not-be-read.md"))
+    """box-deploy: SECRETS_DIR present -> one file per name, the router token has its
+    own file, and the vault is never a fallback (it holds both names here)."""
+    secrets_dir = _box(tmp_path, monkeypatch)
+    _secret(secrets_dir / "token", "shared-x\n")
+    _secret(tmp_path / "router_token", "router-y\n")
     assert config.get_token() == "shared-x"
     assert config.get_token(name="MINIPC_ROUTER_TOKEN") == "router-y"
-    assert config.get_token(name="ios_token") is None  # missing file fails closed
+    assert config.get_token(name="ios_token") is None  # missing file fails closed, vault ignored
     assert config.get_token(name="../token") is None  # a name never walks out of the dir
+
+
+def test_no_secrets_dir_reads_the_vault(tmp_path, monkeypatch):
+    """A Mac running main (no SECRETS_DIR): the legacy vault read stays."""
+    monkeypatch.setattr(config, "SECRETS_DIR", str(tmp_path / "absent"))
+    monkeypatch.setattr(config, "DEFAULT_VAULT_PATH", _vault(tmp_path, VAULT_FIXTURE))
+    assert config.get_token() == SHARED_TOKEN
+    assert config.get_token(name="ios_token") == IOS_TOKEN
+
+
+def test_box_token_symlink_refused(tmp_path, monkeypatch):
+    secrets_dir = _box(tmp_path, monkeypatch)
+    real = _secret(tmp_path / "elsewhere", "shared-x")
+    (secrets_dir / "token").symlink_to(real)
+    assert config.get_token() is None
+
+
+def test_box_token_mode_and_owner(tmp_path, monkeypatch):
+    secrets_dir = _box(tmp_path, monkeypatch)
+    token = _secret(secrets_dir / "token", "shared-x", 0o644)
+    assert config.get_token() is None  # group/other-readable refused
+    token.chmod(0o600)
+    assert config.get_token() == "shared-x"
+    monkeypatch.setattr(config.os, "geteuid", lambda: os.getuid() + 1)
+    assert config.get_token() is None  # not owned by this user
+
+
+def test_box_token_failure_logs_once_per_name(tmp_path, monkeypatch, caplog):
+    _box(tmp_path, monkeypatch)
+    caplog.set_level(logging.ERROR, logger=config.logger.name)
+    for _ in range(5):
+        assert config.get_token() is None
+        assert config.get_token(name="ios_token") is None
+    msgs = [r.getMessage() for r in caplog.records if r.name == config.logger.name]
+    assert len(msgs) == 2, msgs
+    assert "shared-x" not in " ".join(msgs)
