@@ -105,7 +105,7 @@ def test_allowlisted_id_runs_exact_constant_argv(monkeypatch: pytest.MonkeyPatch
     assert calls == [
         ["ssh", "-o", f"ConnectTimeout={devices.CONNECT_TIMEOUT_S}",
          "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3", "-o", "BatchMode=yes",
-         "winpc", "C:\\Users\\i0562\\llm-switch\\bin\\game-mode.cmd on"]
+         "winpc", f"{devices.GAME_MODE_CMD} on"]
     ]
 
 

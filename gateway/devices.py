@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
@@ -31,20 +32,24 @@ router = APIRouter()
 CONNECT_TIMEOUT_S = 8
 RUN_TIMEOUT_S = 30
 
+# Deployment-private: the Windows path of the owner's game-mode script (env, see
+# .env.example). The default expands on the PC's ssh shell (cmd.exe, the OpenSSH default).
+GAME_MODE_CMD = os.environ.get("JARVIS_WINPC_GAME_MODE_CMD") or r"%USERPROFILE%\llm-switch\bin\game-mode.cmd"
+
 ACTIONS: dict[str, dict[str, str]] = {
     "winpc.gaming_mode_on": {
         "alias": "winpc",
-        "command": r"C:\Users\i0562\llm-switch\bin\game-mode.cmd on",
+        "command": f"{GAME_MODE_CMD} on",
         "label": "gaming mode on",
     },
     "winpc.gaming_mode_off": {
         "alias": "winpc",
-        "command": r"C:\Users\i0562\llm-switch\bin\game-mode.cmd off",
+        "command": f"{GAME_MODE_CMD} off",
         "label": "gaming mode off",
     },
     "winpc.gaming_mode_status": {
         "alias": "winpc",
-        "command": r"C:\Users\i0562\llm-switch\bin\game-mode.cmd status",
+        "command": f"{GAME_MODE_CMD} status",
         "label": "gaming mode status",
     },
 }
