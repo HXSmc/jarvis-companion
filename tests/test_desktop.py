@@ -118,17 +118,17 @@ def test_floor_copy_may_be_framed_and_routes_open_chat_to_the_parent(gateway_ser
 
 
 def test_sessions_survive_a_restart_as_digests_in_a_private_file(fresh_store, monkeypatch):
-    session = desktop.mint_session("100.64.0.7")
+    session = desktop.mint_session("192.0.2.7")
     assert stat.S_IMODE(os.stat(fresh_store).st_mode) == 0o600
     assert session not in fresh_store.read_text()  # only the sha256 is stored
     monkeypatch.setattr(desktop, "_sessions", None)  # as after a restart
-    assert desktop.session_valid(session, "100.64.0.7")
-    assert not desktop.session_valid(session + "x", "100.64.0.7")
+    assert desktop.session_valid(session, "192.0.2.7")
+    assert not desktop.session_valid(session + "x", "192.0.2.7")
 
 
 def test_session_is_bound_to_the_client_ip_that_opened_the_link():
-    session = desktop.mint_session("100.64.0.7")
-    assert not desktop.session_valid(session, "100.64.0.8")  # cookie replayed from another node
+    session = desktop.mint_session("192.0.2.7")
+    assert not desktop.session_valid(session, "198.51.100.8")  # cookie replayed from another node
     assert not desktop.session_valid(session, None)
 
 

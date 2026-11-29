@@ -24,6 +24,11 @@ if _bind_host != HOST:
 logger = logging.getLogger(__name__)
 
 
+def overlay_enabled(platform: str, env: dict) -> bool:
+    """The overlay router is Mac-only; OVERLAY_IN_GATEWAY=1 mounts it anywhere (tests, CI)."""
+    return platform == "darwin" or env.get("OVERLAY_IN_GATEWAY") == "1"
+
+
 def warn_if_ios_token_shared() -> bool:
     """Startup check: ios_token == shared token gets a loud warning (True).
 
@@ -57,7 +62,7 @@ async def health() -> dict[str, bool]:
     return {"ok": True}
 
 
-from gateway import agents, cards, central, desktop, hwmode, inbox, notify, overlay_log, quick, repos, screen, vnc, wake
+from gateway import agents, cards, central, desktop, devices, hwmode, inbox, notify, overlay, overlay_log, quick, repos, screen, vnc, wake
 from gateway.flows import flight, signin
 from gateway.siri import router as siri_router
 from gateway.ws import router as ws_router
@@ -69,13 +74,17 @@ app.include_router(signin.router)
 app.include_router(agents.router)
 app.include_router(quick.router, prefix="")
 app.include_router(wake.router, prefix="")
+app.include_router(devices.router, prefix="")  # /device/action: allowlisted ssh device actions (voice)
 app.include_router(inbox.router, prefix="")
 app.include_router(notify.router)  # /notify/notes: app catch-up on missed owner notes (ios_token only)
-app.include_router(overlay_log.router)  # /overlay-log: redacted overlay turns (ios_token only); forwards to the Mac gateway
 app.include_router(central.router)  # /chat + /central/* -> mini PC router (ios_token only)
 app.include_router(repos.router)  # /central/repos*: read-only repo answers (ios_token only; off unless JARVIS_REPO_ROOTS)
 app.include_router(cards.session_router)  # /cards/*: jarvis-card from box sessions (shared token)
 app.include_router(hwmode.router)  # /hwmode/ws: phone camera frames -> lean Claude brain (ios_token only)
+app.include_router(overlay_log.router)  # /overlay-log: redacted overlay turns (ios_token only); forwards when split-deployed
+# /overlay/*: Mac voice overlay (loopback + dedicated overlay token) — Mac-only mount.
+if overlay_enabled(sys.platform, os.environ):
+    app.include_router(overlay.router)
 app.include_router(central.public_router)  # /central/floor page only: no data, no auth
 app.include_router(desktop.router)  # /desktop: the phone app's screens for a PC browser (one-time link login)
 app.add_middleware(desktop.DesktopAuth)  # desktop cookie -> ios_token, phone-app routes only

@@ -454,20 +454,30 @@ async def screen_frame(
     return Response(content=jpeg, media_type="image/jpeg", headers={"ETag": etag})
 
 
-def _focus_mismatch_detail(exc) -> dict:
-    """409 body for a refused focus-locked batch. Never echoes a window title
-    (required or actual) — the frontmost app name is all the client gets."""
-    app = exc.frontmost_app
-    if app:
-        msg = f"Refused: {app} is focused, not the required app/window."
-    else:
-        msg = "Refused: could not read the focused app (check Accessibility permission)."
-    msg += f" Events before index {exc.index} already ran."
+def _refusal_detail(exc) -> dict:
+    """409 body for a refused batch (driver FocusMismatch / InputHalted / ShortcutDenied).
+
+    Never echoes a window title (the caller's require_window or the real
+    one): app names and a window_matched boolean only. events_run counts the
+    events that posted anything, the refused one only when it was partial.
+    """
+    events_run = exc.index + (1 if exc.partial else 0)
+    if hasattr(exc, "shortcut"):  # duck-typed like `reason`: a reloaded driver is another class
+        return {"error": "system_shortcut_denied", "shortcut": exc.shortcut,
+                "refused_index": exc.index, "events_run": events_run, "partial": exc.partial,
+                "message": (f"Refused: {exc.shortcut} is a system-wide macOS shortcut and is blocked by "
+                            f"the gateway. Nothing was sent for event {exc.index}; events before it "
+                            "already ran.")}
+    if not hasattr(exc, "reason"):
+        return {"error": "input_halted", "refused_index": exc.index, "events_run": events_run}
+    msg = (f"Refused ({exc.reason}): {exc.actual_app or 'unknown app'} is focused or under the point, "
+           f"not the required app/window. Events before index {exc.index} already ran.")
     if exc.partial:
-        msg += f" Event {exc.index} was partially typed."
-    msg += f" Focus the required app and resend from index {exc.index}."
-    return {"error": "focus_mismatch", "frontmost_app": app, "refused_index": exc.index,
-            "events_run": exc.index, "partial": exc.partial, "message": msg}
+        msg += f" Event {exc.index} was partially sent."
+    return {"error": "focus_mismatch", "reason": exc.reason, "expected_app": exc.expected_app,
+            "actual_app": exc.actual_app, "window_matched": exc.window_matched,
+            "refused_index": exc.index, "events_run": events_run, "partial": exc.partial,
+            "message": msg}
 
 
 FOCUS_LOCK_UNSUPPORTED = {
@@ -507,8 +517,10 @@ async def screen_input(request: Request, target: Target, body: InputBody) -> dic
             raise HTTPException(status_code=409, detail=FOCUS_LOCK_UNSUPPORTED)
         try:
             await run_in_threadpool(driver.send_events, events)
-        except driver.FocusMismatch as exc:
-            raise HTTPException(status_code=409, detail=_focus_mismatch_detail(exc)) from None
+        except (driver.FocusMismatch, driver.InputHalted, driver.ShortcutDenied) as exc:
+            detail = _refusal_detail(exc)
+            logger.info("screen input refused: %s at index %d", detail.get("reason", detail["error"]), exc.index)
+            raise HTTPException(status_code=409, detail=detail) from None
     else:
         _windows_online()
         reply = await agent_roundtrip(voice_router.request_envelope("screen_input", {"events": events}))

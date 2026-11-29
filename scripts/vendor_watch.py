@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Durable <project> vendor-email watcher (launchd, twice daily).
+"""Durable vendor-email watcher (launchd, twice daily).
 
 Polls both example inboxes via the multi-example MCP server (Streamable HTTP,
 read-only tools), ingests new mail from vendor domains into the shared
@@ -20,6 +20,9 @@ from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from common import config  # noqa: F401 (import loads .env into os.environ — launchd has no shell env)
+
 MCP_URL = "http://127.0.0.1:3765/mcp"
 # Deployment-private values come from env (see .env.example); the required ones
 # are validated loudly in main(), never silently defaulted to real values.
@@ -37,7 +40,9 @@ GATEWAY_NOTIFY_URL = "http://127.0.0.1:8788/inbox/notify"
 # exists ONLY to wake whichever "ios" websocket is connected to the box;
 # the guaranteed WhatsApp/email path above already ran against the Mac call.
 # Deployment-private: unset -> the box poke is skipped (the Mac call above still ran).
-BOX_GATEWAY_NOTIFY_URL = os.environ.get("JARVIS_BOX_NOTIFY_URL", "")
+# JARVIS_BOX_GATEWAY_NOTIFY_URL is the ci-ipa name for the same var; a Mac .env may still use it.
+BOX_GATEWAY_NOTIFY_URL = (os.environ.get("JARVIS_BOX_NOTIFY_URL")
+                          or os.environ.get("JARVIS_BOX_GATEWAY_NOTIFY_URL") or "").strip()
 HTTP_TIMEOUT_S = 30
 MAX_INBOX_ITEMS = 200
 MAX_RESULTS = 25
@@ -194,9 +199,9 @@ def summarize(subject: str, body: str, snippet: str, api_key: str) -> tuple[str,
         'says or asks, from the owner\'s point of view (e.g. \'a vendor asks for '
         'your mobile number\'). If the owner is only waiting on the sender, say '
         'so.",\n'
-        '"next_steps": ["up to 3 concrete actions the OWNER must take BECAUSE OF THIS '
-        'email", ...]} Never list the vendor\'s own actions (that belongs in '
-        'summary as \'waiting on X\'). Never invent steps the email does not '
+        '"next_steps": ["up to 3 concrete actions the OWNER must take BECAUSE OF '
+        'THIS email", ...]} Never list the vendor\'s own actions (that belongs '
+        'in summary as \'waiting on X\'). Never invent steps the email does not '
         'trigger. Use an empty list if the email needs nothing from the owner.')
     user = f"Subject: {subject}\n\n{body[:20000]}"
     payload = {"model": SUMMARY_MODEL,

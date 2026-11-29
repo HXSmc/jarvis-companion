@@ -10,6 +10,16 @@ dist/
 shortcuts/build/
 *.md
 !/README.md
+!/docs/jarvis-facts.md
+!/skills/blender-object/SKILL.md
+!/skills/svg-drawing/SKILL.md
 .env
 .env.*
 !.env.example
+.privacy-patterns
+.privacy-allow
+
+# openWakeWord models (CC BY-NC-SA 4.0): downloaded on first run by mac/voice/wakeword.py
+models/hey_jarvis_v0.1.*
+models/embedding_model.*
+models/melspectrogram.*

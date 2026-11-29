@@ -5,10 +5,11 @@
 # PC); the legacy self-built .exe still works when passed explicitly.
 set -euo pipefail
 
+# Deployment-private taildrop target comes from .env next to the repo root
+# (see .env.example); missing var aborts here, named, never defaulted.
 ENV_FILE="$(cd "$(dirname "$0")/.." && pwd)/.env"
 [ -f "$ENV_FILE" ] && . "$ENV_FILE"
 
-WINPC="${JARVIS_WINPC_TAILDROP:?JARVIS_WINPC_TAILDROP is not set (copy .env.example to .env)}"
 ZIP="${1:-dist/jarvis-windows-agent.zip}"
 
 if [[ ! -f "$ZIP" ]]; then
@@ -20,6 +21,7 @@ fi
 
 command -v tailscale >/dev/null 2>&1 || { echo "error: tailscale CLI not found in PATH" >&2; exit 1; }
 
+WINPC="${JARVIS_WINPC_TAILDROP:?JARVIS_WINPC_TAILDROP is not set (the tailnet device name, see .env.example)}"
 echo "Sending $(basename "$ZIP") to $WINPC ..."
 tailscale file cp "$ZIP" "$WINPC":
 

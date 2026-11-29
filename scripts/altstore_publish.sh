@@ -15,6 +15,8 @@
 # log only, not written into source.json).
 set -euo pipefail
 
+# Deployment-private host comes from .env next to the repo root (see
+# .env.example); missing var aborts here, named, never defaulted.
 ENV_FILE="$(cd "$(dirname "$0")/.." && pwd)/.env"
 [ -f "$ENV_FILE" ] && . "$ENV_FILE"
 

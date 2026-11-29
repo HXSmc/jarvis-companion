@@ -414,6 +414,8 @@ final class AppModel: ObservableObject {
     /// brain path keeps it nil (spec §22).
     @Published var routeTag: String?
     @Published var isSending = false
+    /// One-shot from the engine row: the next send starts a fresh session.
+    @Published var newSession = false
     @Published var showSettings = false
     @Published var showPushedPage = false
     @Published var showInbox = false
@@ -506,6 +508,12 @@ final class AppModel: ObservableObject {
         routeTag = nil
         lastSession = nil
         replyIsError = false
+        // A picked engine that is down never silently becomes Hub: say so, send nothing.
+        let choice = EngineStore.sendChoice()
+        if let blocked = choice.blocked {
+            fail(blocked)
+            return
+        }
         isSending = true
         // F3: URLComponents-built endpoint — https enforced, no query or
         // fragment leaking into the path.
@@ -519,7 +527,10 @@ final class AppModel: ObservableObject {
         request.setValue("Bearer \(AppSettings.token)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.timeoutInterval = 30
-        request.httpBody = try? JSONSerialization.data(withJSONObject: ["text": text])
+        var body: [String: Any] = ["text": text]
+        if let engine = choice.engine { body["engine"] = engine }
+        if newSession { body["new_session"] = true }
+        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
         URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
             DispatchQueue.main.async {
                 guard let self = self else { return }
@@ -534,6 +545,11 @@ final class AppModel: ObservableObject {
                    !(200...299).contains(http.statusCode) {
                     if http.statusCode == 401 || http.statusCode == 403 {
                         self.fail("unauthorized, check the token in Settings")
+                    } else if let data = data,
+                              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                              let detail = obj["detail"] as? String, EngineStore.isLocalModelError(detail) {
+                        // the local model's 503/409 wording reaches the owner verbatim
+                        self.fail(detail)
                     } else {
                         self.fail("HTTP \(http.statusCode)")
                     }
@@ -550,10 +566,16 @@ final class AppModel: ObservableObject {
                 }
                 self.replyText = reply
                 if let sid = obj["session_id"] as? String, !sid.isEmpty {
-                    self.lastSession = ChatTarget(sessionID: sid, title: obj["title"] as? String ?? "Chat")
+                    // "Open chat" on a local answer stays local: it names the engine on every message
+                    let local = EngineStore.isLocal(choice.engine)
+                    self.lastSession = ChatTarget(sessionID: sid, title: obj["title"] as? String ?? "Chat",
+                                                  engine: local ? choice.engine : nil, localOnly: local)
                 }
                 self.replyIsError = false
                 self.typedText = ""
+                // "New session" and the engine pick are one-shot: both reset after one successful send so they never silently stick; a failed send keeps them for Retry.
+                self.newSession = false
+                EngineStore.resetAfterReply(ifStill: choice.engine, reply: obj)
                 Haptics.success()
             }
         }.resume()
@@ -589,7 +611,7 @@ final class AppModel: ObservableObject {
         let text = typedText.trimmingCharacters(in: .whitespacesAndNewlines)
         if !attachments.isEmpty {
             sendWithFiles(text)
-        } else if text.hasPrefix("?") {
+        } else if EngineStore.usesQuickAsk(text) {
             quickAsk(text)
         } else {
             ask(text)
@@ -622,6 +644,9 @@ final class AppModel: ObservableObject {
         routeTag = nil
         lastSession = nil
         replyIsError = false
+        // the engine is fixed now, before any upload: a pick change or reset meanwhile cannot move it
+        let choice = EngineStore.sendChoice()
+        if let blocked = choice.blocked { return fail(blocked) }
         isSending = true
         let thread = "app-" + String(UUID().uuidString.prefix(8)).lowercased()
         Task { @MainActor [weak self] in
@@ -632,17 +657,25 @@ final class AppModel: ObservableObject {
                 for index in files.indices where files[index].uploadedID == nil {
                     files[index].uploadedID = try await Central.upload(files[index])
                 }
-                let obj = try await Central.json(Central.request("/chat", method: "POST", json: [
+                var body: [String: Any] = [
                     "msg_id": UUID().uuidString, "thread_id": thread, "text": text,
                     "attachments": files.compactMap(\.uploadedID),
-                ], timeout: 45))
+                ]
+                if let engine = choice.engine { body["engine"] = engine }
+                if self.newSession { body["new_session"] = true }
+                let obj = try await Central.json(Central.request("/chat", method: "POST", json: body, timeout: 45))
                 let reply = obj["reply"] as? String ?? ""
                 self.replyText = reply.isEmpty ? "sent" : reply
                 if let sid = obj["session_id"] as? String, !sid.isEmpty {
-                    self.lastSession = ChatTarget(sessionID: sid, title: obj["title"] as? String ?? "Chat")
+                    let local = EngineStore.isLocal(choice.engine)
+                    self.lastSession = ChatTarget(sessionID: sid, title: obj["title"] as? String ?? "Chat",
+                                                  engine: local ? choice.engine : nil, localOnly: local)
                 }
                 self.attachments = []
                 self.typedText = ""
+                // "New session" and the engine pick are one-shot: both reset after one successful send so they never silently stick; a failed send keeps them for Retry.
+                self.newSession = false
+                EngineStore.resetAfterReply(ifStill: choice.engine, reply: obj)
                 Haptics.success()
             } catch {
                 self.attachments = files
@@ -662,6 +695,8 @@ final class AppModel: ObservableObject {
         // F1: a bare `?` (question empty after strip) never sends, mirroring
         // ask()'s `!text.isEmpty` guard.
         guard text.hasPrefix("?"), !question.isEmpty, !isSending, askReady else { return }
+        // /ask is a cloud pipeline: a local-only (or unlisted) pick goes through the router instead
+        guard EngineStore.usesQuickAsk(text) else { return ask(text) }
         ownerText = text
         replyText = nil
         routeTag = nil
@@ -794,7 +829,7 @@ final class AppModel: ObservableObject {
     }
 
     private func fail(_ message: String) {
-        setFailure("ask failed: \(message)")
+        setFailure(EngineStore.errorText(message, prefix: "ask failed: "))
     }
 
     private func fail(_ error: Error) {
@@ -842,6 +877,13 @@ final class AppModel: ObservableObject {
         // the audio-keepalive WS gets reclaimed; submitting while foregrounded
         // would be pointless (the live WS already delivers inbox_new).
         if phase == .background { InboxNotifier.scheduleBackgroundRefresh() }
+        // Foreground kick: a socket that died while backgrounded (or during
+        // a sleep/wake of the gateway's box) used to show "disconnected"
+        // forever since nothing ever re-checked it. Catch it within seconds
+        // of coming back to the app instead of waiting on the heartbeat.
+        if phase == .active { bridge.foregrounded() }
+        // Owner notes the socket missed while the app was away (catch-up).
+        if phase == .active { InboxNotifier.catchUpNotes() }
     }
 
     private func handleCommand(id: String, type: String, payload: [String: Any]) {
@@ -905,17 +947,23 @@ final class AppModel: ObservableObject {
             reportResult(id: id, ok: true, data: ["unread": payload["unread"] ?? 0])
         case "owner_note":
             // Gateway push (gateway/notify.py): a late answer to a Home
-            // question, or a session waiting for the owner. Home shows it like
-            // a reply; a notification goes out either way.
+            // question, a session that needs the owner, or one that is done.
+            // Home shows it like a reply; a notification goes out either way,
+            // unless the /notify/notes catch-up already showed this seq.
             let title = payload["title"] as? String ?? "Jarvis"
             let text = payload["text"] as? String ?? ""
             let sid = (payload["session_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-            ownerText = title
-            replyText = text
-            replyIsError = false
-            routeTag = nil
-            lastSession = sid.map { ChatTarget(sessionID: $0, title: title) }
-            InboxNotifier.notifyNote(title: title, body: text, sessionID: sid)
+            let seq = payload["seq"] as? Int
+            let (show, cursor) = NoteCursor.live(seq: seq, after: NoteCursor.stored)
+            NoteCursor.stored = cursor
+            if show {
+                ownerText = title
+                replyText = text
+                replyIsError = false
+                routeTag = nil
+                lastSession = sid.map { ChatTarget(sessionID: $0, title: title) }
+                InboxNotifier.notifyNote(title: title, body: text, sessionID: sid, seq: seq)
+            }
             reportResult(id: id, ok: true, data: [:])
         default:
             reportResult(id: id, ok: false, data: ["error": "unknown command: \(type)"])
@@ -946,8 +994,10 @@ struct ContentView: View {
     @FocusState private var typedFieldFocused: Bool
     /// Wordmark menu choice: Controls (this screen), Sessions, Floor.
     @AppStorage("homeView") private var homeView: HomeView = .controls
+    @AppStorage("engineID") private var engineID = "hub"
     @State private var showPhotos = false
     @State private var showFiles = false
+    @State private var showHardware = false
 
     var body: some View {
         ZStack {
@@ -974,6 +1024,8 @@ struct ContentView: View {
                         }
                     }
                     typedRow
+                    EnginePickerRow(engineID: $engineID, newSession: $model.newSession)
+                        .disabled(model.isSending)  // no pick changes while a send is on its way
                 case .sessions:
                     SessionsBoard()
                 case .floor:
@@ -1000,7 +1052,7 @@ struct ContentView: View {
     }
 
     private var topBar: some View {
-        HStack(spacing: 16) {
+        HStack(spacing: 8) {
             Menu {
                 Picker("View", selection: $homeView) {
                     ForEach(HomeView.allCases, id: \.self) { Text($0.label).tag($0) }
@@ -1010,6 +1062,8 @@ struct ContentView: View {
                     Text("JARVIS")
                         .font(.system(size: markSize, weight: .semibold))
                         .tracking(2.6)
+                        .lineLimit(1)
+                        .fixedSize()  // never wrap the wordmark; the status pill gives way instead
                     Image(systemName: "chevron.down")
                         .font(.system(size: markSize * 0.8, weight: .semibold))
                 }
@@ -1020,6 +1074,18 @@ struct ContentView: View {
             .accessibilityLabel("Home view: \(homeView.label)")
             Spacer(minLength: 8)
             statusPill
+            Button {
+                showHardware = true
+            } label: {
+                Image(systemName: "wrench.and.screwdriver")
+                    .font(.system(size: 17, weight: .medium))
+                    .foregroundColor(.jarvisMuted)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("Hardware Mode")
+            // On the button, not the root: the root already presents a full-screen cover.
+            .fullScreenCover(isPresented: $showHardware) { HardwareModeView() }
             Button {
                 model.showInbox = true
             } label: {

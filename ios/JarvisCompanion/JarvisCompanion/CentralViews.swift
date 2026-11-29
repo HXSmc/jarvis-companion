@@ -1,3 +1,4 @@
+import PDFKit
 import PhotosUI
 import SwiftUI
 import UniformTypeIdentifiers
@@ -126,6 +127,14 @@ struct CentralSession: Identifiable, Decodable, Equatable {
     let doneVerdictReason: String?
     let lifecycle: String?
     let purpose: String?
+    /// Engine owning this session ("claude" = Hub, nil = an older router).
+    let engine: String?
+    /// A local-only chat (no other model may touch it) and which machine answers it.
+    let localOnly: Bool?
+    let upstream: String?
+    /// What the session put on its card with `jarvis-card` (gateway/cards.py):
+    /// an ask with buttons, files, child sessions, the owner's last message.
+    let card: CardInfo?
 
     var id: String { sessionId }
 
@@ -273,6 +282,12 @@ struct ChatTarget: Identifiable {
     let id = UUID()
     let sessionID: String?
     let title: String
+    /// Engine of the session this target opens (nil for a new thread).
+    var engine: String? = nil
+    /// Text already in the composer (card "Revise"), focused on open.
+    var draft: String = ""
+    /// The session is local-only: every message names `engine` (never the picker).
+    var localOnly = false
 }
 
 @MainActor
@@ -291,6 +306,25 @@ final class SessionsModel: ObservableObject {
             return
         } catch {
             self.error = error.localizedDescription
+        }
+    }
+
+    /// A card button: the gateway sends the session one plain message, then the card refreshes.
+    /// Returns an error line for the card, or nil when it went through.
+    /// `note` is only sent by the Message field of a `mac` ask (stored, not sent to a session).
+    func answer(sessionID: String, needID: String, answer: String, checked: [Bool] = [],
+                note: String = "") async -> String? {
+        do {
+            let body: [String: Any] = ["msg_id": UUID().uuidString, "need_id": needID,
+                                       "answer": answer, "checked": checked, "note": note]
+            _ = try await Central.data(Central.request("/central/cards/\(sessionID)/answer", method: "POST", json: body))
+            await refresh()
+            return nil
+        } catch is CancellationError {
+            return nil
+        } catch {
+            await refresh()
+            return error.localizedDescription
         }
     }
 
@@ -316,6 +350,8 @@ struct SessionsBoard: View {
     @StateObject private var model = SessionsModel()
     @State private var openChat: ChatTarget?
     @State private var openRecap: RecapTarget?
+    @State private var openHardware: HWTarget?
+    @State private var openFile: CardFileTarget?
     @Environment(\.scenePhase) private var scenePhase
 
     private struct Column {
@@ -384,6 +420,8 @@ struct SessionsBoard: View {
         }
         .sheet(item: $openChat) { ChatView(target: $0) }
         .sheet(item: $openRecap) { RecapView(model: model, sessionID: $0.id) }
+        .sheet(item: $openFile) { CardFileView(target: $0) }
+        .fullScreenCover(item: $openHardware) { HardwareModeView(initialTask: $0.task, sessionId: $0.id) }
     }
 
     private func column(_ column: Column) -> some View {
@@ -402,6 +440,13 @@ struct SessionsBoard: View {
                             SessionCard(session: session)
                         }
                         .buttonStyle(.plain)
+                        if let card = session.card, card.hasContent {
+                            CardExtras(session: session, card: card, model: model, compact: true,
+                                       openChat: { openChat = $0 },
+                                       openFile: { openFile = $0 },
+                                       openSession: { openRecap = RecapTarget(id: $0) },
+                                       openHardware: { openHardware = $0 })
+                        }
                     }
                     if items.isEmpty {
                         Text("nothing here")
@@ -468,6 +513,9 @@ struct SessionCard: View {
                         .foregroundColor(.centralPurple)
                         .lineLimit(1)
                 }
+            }
+            if let note = EngineStore.upstreamNote(session.upstream) {
+                Text(note).font(.caption).foregroundColor(.jarvisMuted)
             }
             if let line = session.recapPreview ?? session.summary, !line.isEmpty {
                 Text(line)
@@ -567,6 +615,13 @@ struct RecapView: View {
     let sessionID: String
     @Environment(\.dismiss) private var dismiss
     @State private var openChat: ChatTarget?
+    @State private var openFile: CardFileTarget?
+    @State private var openChild: RecapTarget?
+
+    init(model: SessionsModel, sessionID: String) {
+        self.model = model
+        self.sessionID = sessionID
+    }
 
     private var session: CentralSession? {
         model.sessions.first { $0.sessionId == sessionID }
@@ -591,7 +646,12 @@ struct RecapView: View {
                                     .foregroundColor(.centralPurple)
                             }
                         }
-                        let bullets = session.recap ?? []
+                        if let note = EngineStore.upstreamNote(session.upstream) {
+                            Text(note).font(.footnote).foregroundColor(.jarvisMuted)
+                        }
+                        // An open card ask shows below with its buttons; don't say it twice.
+                        let asking = session.card?.need.map { $0.answered == nil } ?? false
+                        let bullets = (session.recap ?? []).filter { !(asking && $0.hasPrefix("Needs you")) }
                         if bullets.isEmpty {
                             Text(session.summary ?? "No recap yet.")
                                 .font(.body)
@@ -606,8 +666,15 @@ struct RecapView: View {
                                 }
                             }
                         }
+                        if let card = session.card, card.hasContent {
+                            CardExtras(session: session, card: card, model: model, compact: false,
+                                       openChat: { openChat = $0 },
+                                       openFile: { openFile = $0 },
+                                       openSession: { openChild = RecapTarget(id: $0) })
+                        }
                         Button {
-                            openChat = ChatTarget(sessionID: session.sessionId, title: session.displayTask)
+                            openChat = ChatTarget(sessionID: session.sessionId, title: session.displayTask,
+                                                  engine: session.engine, localOnly: session.localOnly == true)
                         } label: {
                             Label("Open chat", systemImage: "bubble.left.and.bubble.right")
                                 .font(.headline)
@@ -632,6 +699,8 @@ struct RecapView: View {
             }
         }
         .sheet(item: $openChat) { ChatView(target: $0) }
+        .sheet(item: $openFile) { CardFileView(target: $0) }
+        .sheet(item: $openChild) { RecapView(model: model, sessionID: $0.id) }
     }
 }
 
@@ -646,6 +715,8 @@ struct ChatLine: Identifiable, Equatable {
     var chip: String?
     /// Files sent with an owner message (shown as chips above its text).
     var files: [ChatAttachment] = []
+    /// Jarvis lines of a local chat: which machine answered (`gaming-pc` / `mini-pc`).
+    var upstream: String? = nil
 }
 
 /// A file picked for the next message. `uploadedID` is set once the gateway
@@ -735,10 +806,41 @@ final class ChatModel: ObservableObject {
     @Published var canRetry = false
     /// Files picked for the next message.
     @Published var attachments: [ChatAttachment] = []
+    /// One-shot from the engine row: the next send detaches onto a fresh thread.
+    @Published var newSession = false
+    /// Engine owning sessionID ("claude" = Hub); what the picker shows while bound.
+    @Published var sessionEngine: String?
+    /// A local-only chat's engine id: sent on EVERY message (first send, follow-ups,
+    /// Retry) whatever the picker says, never left to the gateway's memory. Cleared
+    /// only when "New session" detaches onto a fresh thread.
+    @Published private(set) var localEngine: String?
+    /// Opened on a session whose engine we were not told (notification, floor, inbox):
+    /// no send until the row is looked up, so a local chat never goes out unnamed.
+    @Published private(set) var engineUnknown = false
+    @Published private(set) var lookupFailed = false
+    /// Why this thread takes no more sends (the server contradicted a local chat).
+    @Published private(set) var sendBlock: String?
+    /// The server said this thread belongs to another engine (409): the picker unlocks.
+    @Published private(set) var wrongChat = false
 
-    let threadID = "app-" + String(UUID().uuidString.prefix(8)).lowercased()
+    private(set) var threadID = "app-" + String(UUID().uuidString.prefix(8)).lowercased()
     private var pendingMsgID: String?
-    private var failed: (text: String, files: [ChatAttachment], ownerIndex: Int)?
+    /// `route` is the engine choice made when the owner sent it (nil = not made, the
+    /// send was blocked): Retry reuses it and never re-reads the picker. `pick` is the
+    /// picker id at the moment a send was refused: Retry refuses again if it moved.
+    private var failed: (text: String, files: [ChatAttachment], ownerIndex: Int, route: Route?, pick: String?)?
+    /// The running row lookup (one at a time; cancelled by a detach or close()).
+    private var lookupTask: Task<Void, Never>?
+    private var lookupRunning = false
+    /// Wait before the one re-check of a row the list does not have yet (a new chat).
+    static var lookupRecheckNanos: UInt64 = 1_000_000_000
+
+    /// One message's engine, fixed synchronously at send time. `pick` is the picker id
+    /// it came from (nil when the thread named it), so success resets only that pick.
+    private struct Route {
+        let engine: String?
+        let pick: String?
+    }
     /// Highest seq seen; nil until the first event (seq 0 is a real event).
     private var lastSeq: Int?
     /// Seq of every rendered event: a replay (fresh open of an old session, a
@@ -761,9 +863,99 @@ final class ChatModel: ObservableObject {
 
     private enum StreamEnd { case unauthorized, dropped(gotEvent: Bool) }
 
-    init(sessionID: String?, title: String) {
+    init(sessionID: String?, title: String, engine: String? = nil, localOnly: Bool = false) {
         self.sessionID = sessionID
         self.title = title
+        self.sessionEngine = engine
+        self.localEngine = (localOnly || EngineStore.isLocal(engine)) ? engine : nil
+        self.engineUnknown = sessionID != nil && engine == nil
+    }
+
+    /// What the engine row is locked to (nil = the picker is live).
+    var lockedEngine: String? {
+        if newSession || (wrongChat && sessionID == nil) { return nil }
+        if engineUnknown { return "" }  // shown as `lockedLabel`
+        if sessionID == nil { return localEngine }
+        return sessionEngine ?? localEngine ?? "claude"
+    }
+
+    var lockedLabel: String? {
+        engineUnknown ? (lookupFailed ? "Engine unknown" : "Checking engine…") : nil
+    }
+
+    static let notListedNote = "This chat is not in the session list, so the app cannot tell which engine it uses. "
+        + "Turn on New session to continue in a fresh chat, or tap Check engine again."
+
+    /// Starts the row lookup unless one is already running ("Check engine again").
+    func checkEngine() {
+        guard engineUnknown, !lookupRunning else { return }
+        lookupTask = Task { await resolveEngine() }
+    }
+
+    /// Looks up the row of a session opened without its engine. Until it is known,
+    /// and when the lookup fails, sends stay blocked (never a guess, never Hub).
+    func resolveEngine() async {
+        guard engineUnknown, !lookupRunning, let sid = sessionID else { return }
+        lookupRunning = true
+        defer { lookupRunning = false }
+        lookupFailed = false
+        // a detach, close() or newer lookup while we waited: this answer is stale
+        var stillWanted: Bool { !Task.isCancelled && sessionID == sid && engineUnknown }
+        do {
+            var row = try await Self.listedRow(sid)
+            if row == nil, stillWanted {  // listed fine but not there: a new chat may lag
+                try await Task.sleep(nanoseconds: Self.lookupRecheckNanos)
+                if stillWanted { row = try await Self.listedRow(sid) }
+            }
+            guard stillWanted else { return }
+            guard let row = row else {
+                lookupFailed = true
+                lines.append(ChatLine(role: .error, text: Self.notListedNote))
+                return
+            }
+            if row.localOnly == true || EngineStore.isLocal(row.engine) {
+                guard let engine = row.engine else { throw CentralError("local chat with no engine id") }
+                localEngine = engine
+            }
+            sessionEngine = row.engine ?? "claude"
+            engineUnknown = false
+        } catch {
+            guard stillWanted else { return }
+            lookupFailed = true
+            lines.append(ChatLine(role: .error, text: "Could not check this chat's engine: \(error.localizedDescription). Nothing was sent."))
+        }
+    }
+
+    /// One row of GET /central/sessions (nil = not listed). Rows that do not decode
+    /// are skipped, so one bad row never blocks the lookup.
+    private static func listedRow(_ sid: String) async throws -> CentralSession? {
+        struct Lossy: Decodable {
+            let row: CentralSession?
+            init(from decoder: Decoder) throws { row = try? CentralSession(from: decoder) }
+        }
+        let data = try await Central.data(Central.request("/central/sessions"))
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try decoder.decode([Lossy].self, from: data).lazy.compactMap(\.row).first { $0.sessionId == sid }
+    }
+
+    /// The engine for the next message, fixed now (before any upload or await).
+    private func route() -> (route: Route?, blocked: String?) {
+        if let block = sendBlock { return (nil, block) }
+        if engineUnknown {
+            return (nil, lookupFailed
+                ? "This chat's engine is unknown. Turn on New session to continue in a fresh chat, or tap Check engine again."
+                : "Still checking this chat's engine.")
+        }
+        if let local = localEngine { return (Route(engine: local, pick: nil), nil) }
+        if sessionID != nil { return (Route(engine: nil, pick: nil), nil) }  // a bound cloud session names none
+        let pick = UserDefaults.standard.string(forKey: "engineID") ?? EngineOption.hub.id
+        // a picked engine that is down never silently becomes Hub
+        let choice = EngineStore.sendChoice()
+        if let blocked = choice.blocked { return (nil, blocked) }
+        // set now: a failed or timed-out send, and every later message, stay local
+        if EngineStore.isLocal(choice.engine) { localEngine = choice.engine }
+        return (Route(engine: choice.engine, pick: pick), nil)
     }
 
     func addAttachment(_ file: ChatAttachment) {
@@ -785,6 +977,32 @@ final class ChatModel: ObservableObject {
     func send(_ raw: String) {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty || !attachments.isEmpty, !isSending else { return }
+        if newSession, sessionID != nil || localEngine != nil || sendBlock != nil || wrongChat {
+            let hadSession = sessionID != nil
+            // Detach onto a fresh thread: the old session keeps running on the
+            // server and stays in the Sessions list; its lines stay above a divider.
+            streamTask?.cancel()
+            streamTask = nil
+            streamConnected = false
+            lookupTask?.cancel()
+            lookupTask = nil
+            sessionID = nil
+            sessionEngine = nil
+            localEngine = nil
+            engineUnknown = false
+            lookupFailed = false
+            sendBlock = nil
+            wrongChat = false
+            lastSeq = nil
+            seenSeqs = []
+            echoed = []
+            chips = ChatChipMachine()
+            turnActive = false
+            options = []
+            if hadSession { lines.append(ChatLine(role: .status, text: "New session. The previous one stays in Sessions.")) }
+            threadID = "app-" + String(UUID().uuidString.prefix(8)).lowercased()
+            title = "New chat"
+        }
         let files = attachments
         attachments = []
         lines.append(ChatLine(role: .owner, text: text, files: files))
@@ -792,16 +1010,46 @@ final class ChatModel: ObservableObject {
         // Read before deliver flips it: true means a turn is already running,
         // so this message queues behind it (skip-counted dones).
         let midTurn = turnActive
-        deliver(text, files: files, ownerIndex: lines.count - 1, midTurn: midTurn)
+        let chosen = route()
+        guard let fixed = chosen.route else {
+            return refuse(chosen.blocked ?? "", text: text, files: files, ownerIndex: lines.count - 1)
+        }
+        deliver(text, files: files, ownerIndex: lines.count - 1, midTurn: midTurn, route: fixed)
     }
 
-    /// Resend the failed message with the SAME msg_id (files already uploaded are not sent again).
+    /// Resend the failed message with the SAME msg_id and the SAME engine choice
+    /// (files already uploaded are not sent again).
     func retry() {
         guard let failed = failed, !isSending else { return }
-        deliver(failed.text, files: failed.files, ownerIndex: failed.ownerIndex, midTurn: false)
+        if let block = sendBlock { return refuse(block, text: failed.text, files: failed.files, ownerIndex: failed.ownerIndex) }
+        let pickNow = UserDefaults.standard.string(forKey: "engineID") ?? EngineOption.hub.id
+        if failed.route == nil, usesPicker, let refusedPick = failed.pick, refusedPick != pickNow {
+            // the owner sent this with another pick: never resend it on the new one silently
+            return refuse("The engine changed. Send again to use \(EngineStore.label(forSession: pickNow)).",
+                          text: failed.text, files: failed.files, ownerIndex: failed.ownerIndex)
+        }
+        let chosen: (route: Route?, blocked: String?) = failed.route.map { ($0, nil) } ?? route()
+        guard let fixed = chosen.route else {
+            return refuse(chosen.blocked ?? "", text: failed.text, files: failed.files, ownerIndex: failed.ownerIndex)
+        }
+        deliver(failed.text, files: failed.files, ownerIndex: failed.ownerIndex, midTurn: false, route: fixed)
     }
 
-    private func deliver(_ text: String, files: [ChatAttachment], ownerIndex: Int, midTurn: Bool) {
+    /// A send that may not go out: an error line and Retry, nothing uploaded or posted.
+    private func refuse(_ reason: String, text: String, files: [ChatAttachment], ownerIndex: Int) {
+        let pick = UserDefaults.standard.string(forKey: "engineID") ?? EngineOption.hub.id
+        failed = (text: text, files: files, ownerIndex: ownerIndex, route: nil, pick: pick)
+        canRetry = true
+        lines.append(ChatLine(role: .error, text: EngineStore.errorText(reason, prefix: "send failed: ")))
+        Haptics.error()
+    }
+
+    /// The next message's engine would come from the picker (an unbound, unmarked thread).
+    private var usesPicker: Bool {
+        sendBlock == nil && !engineUnknown && localEngine == nil && sessionID == nil
+    }
+
+    private func deliver(_ text: String, files: [ChatAttachment], ownerIndex: Int, midTurn: Bool, route: Route) {
         guard let msgID = pendingMsgID else { return }
         failed = nil
         canRetry = false
@@ -819,6 +1067,7 @@ final class ChatModel: ObservableObject {
                 var body: [String: Any] = ["msg_id": msgID, "text": text]
                 let ids = files.compactMap(\.uploadedID)
                 if !ids.isEmpty { body["attachments"] = ids }
+                if let engine = route.engine { body["engine"] = engine }
                 if let sid = sessionID {
                     let obj = try await Central.json(Central.request(
                         "/central/sessions/\(sid)/message", method: "POST", json: body
@@ -830,19 +1079,29 @@ final class ChatModel: ObservableObject {
                     )
                 } else {
                     body["thread_id"] = threadID
+                    if newSession { body["new_session"] = true }
                     let obj = try await Central.json(Central.request(
                         "/chat", method: "POST", json: body, timeout: 45
                     ))
                     apply(route: obj, ownerIndex: ownerIndex)
+                    newSession = false
+                    // engine pick is one-shot too (also when the sheet closed mid-send)
+                    EngineStore.resetAfterReply(ifStill: route.pick, reply: obj)
                 }
                 pendingMsgID = nil
                 Haptics.success()
                 wakeStream()
             } catch {
                 turnActive = false
-                failed = (text: text, files: files, ownerIndex: ownerIndex)
+                failed = (text: text, files: files, ownerIndex: ownerIndex, route: route, pick: route.pick)
                 canRetry = true
-                lines.append(ChatLine(role: .error, text: "send failed: \(error.localizedDescription)"))
+                let message = error.localizedDescription
+                // not this engine's chat: unlock the picker, keep the server's words, resend nothing
+                if message.hasPrefix("This chat belongs to") && sessionID == nil {
+                    wrongChat = true
+                    localEngine = nil
+                }
+                lines.append(ChatLine(role: .error, text: EngineStore.errorText(message, prefix: "send failed: ")))
                 Haptics.error()
             }
         }
@@ -853,6 +1112,23 @@ final class ChatModel: ObservableObject {
         lines[ownerIndex].chip = action
         if let sid = obj["session_id"] as? String, !sid.isEmpty { sessionID = sid }
         if let title = obj["title"] as? String, !title.isEmpty { self.title = title }
+        let upstream = obj["upstream"] as? String
+        let engine = obj["engine"] as? String
+        let contradicted = localEngine != nil && EngineStore.isKnownCloud(engine)
+        if contradicted {
+            // fail closed: the server put a local chat on a cloud engine; no more sends here
+            sendBlock = "This chat was not answered by the local model. Start a new session."
+            localEngine = nil
+        }
+        defer { if contradicted { lines.append(ChatLine(role: .error, text: sendBlock ?? "")) } }
+        if let engine = engine {
+            sessionEngine = engine
+            // `upstream` proves local only for an engine that is not a known cloud one
+            if localEngine == nil, sendBlock == nil, !EngineStore.isKnownCloud(engine),
+               upstream != nil || EngineStore.isLocal(engine) { localEngine = engine }
+        } else if let local = localEngine {
+            sessionEngine = local  // the locked chip never says Hub on a local chat
+        }
         // The stream replays this turn's reply: mark its seq rendered and resume after it.
         let seq = obj["seq"] as? Int
         if let seq = seq {
@@ -860,7 +1136,7 @@ final class ChatModel: ObservableObject {
             lastSeq = max(lastSeq ?? seq, seq)
         }
         if let reply = obj["reply"] as? String, !reply.isEmpty {
-            lines.append(ChatLine(role: .jarvis, text: reply))
+            lines.append(ChatLine(role: .jarvis, text: reply, upstream: upstream))
             if seq == nil { echoed.append(reply) }
         }
         if action == "needs_input" {
@@ -876,6 +1152,7 @@ final class ChatModel: ObservableObject {
     func open() {
         closed = false
         startStream()
+        checkEngine()
     }
 
     func startStream() {
@@ -928,6 +1205,8 @@ final class ChatModel: ObservableObject {
 
     func close() {
         closed = true
+        lookupTask?.cancel()
+        lookupTask = nil
         streamTask?.cancel()
         streamTask = nil
         streamConnected = false
@@ -993,9 +1272,10 @@ final class ChatModel: ObservableObject {
         // Option buttons only live while the session is waiting on them.
         if type != "needs_input" { options = [] }
         let text = event["text"] as? String ?? ""
+        let upstream = event["upstream"] as? String
         switch type {
         case "text":
-            if !text.isEmpty, !alreadyShown(text) { lines.append(ChatLine(role: .jarvis, text: text)) }
+            showReply(text, upstream: upstream)
         case "status":
             if !text.isEmpty { lines.append(ChatLine(role: .status, text: text)) }
         case "needs_input":
@@ -1010,7 +1290,7 @@ final class ChatModel: ObservableObject {
             echoed = []
         case "done":
             turnActive = false
-            if !text.isEmpty, !alreadyShown(text) { lines.append(ChatLine(role: .jarvis, text: text)) }
+            showReply(text, upstream: upstream)
             echoed = []
         default:
             break
@@ -1033,6 +1313,17 @@ final class ChatModel: ObservableObject {
         }
     }
 
+    /// A reply line; if /chat already showed it, the stream's `upstream` still tags that line.
+    private func showReply(_ text: String, upstream: String?) {
+        guard !text.isEmpty else { return }
+        if !alreadyShown(text) {
+            lines.append(ChatLine(role: .jarvis, text: text, upstream: upstream))
+        } else if let upstream = upstream,
+                  let index = lines.lastIndex(where: { $0.role == .jarvis && $0.text == text && $0.upstream == nil }) {
+            lines[index].upstream = upstream
+        }
+    }
+
     /// True once for a text /chat already rendered; that copy is then forgotten.
     private func alreadyShown(_ text: String) -> Bool {
         guard let index = echoed.firstIndex(of: text) else { return false }
@@ -1050,9 +1341,15 @@ struct ChatView: View {
     @State private var showPhotos = false
     @State private var showFiles = false
     @FocusState private var draftFocused: Bool
+    @AppStorage("engineID") private var engineID = "hub"
+
+    private let startsWithDraft: Bool
 
     init(target: ChatTarget) {
-        _model = StateObject(wrappedValue: ChatModel(sessionID: target.sessionID, title: target.title))
+        _model = StateObject(wrappedValue: ChatModel(sessionID: target.sessionID, title: target.title,
+                                                     engine: target.engine, localOnly: target.localOnly))
+        _draft = State(initialValue: target.draft)
+        startsWithDraft = !target.draft.isEmpty
     }
 
     var body: some View {
@@ -1088,6 +1385,10 @@ struct ChatView: View {
                     .disabled(model.isSending)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
+            if model.lookupFailed {
+                Button { model.checkEngine() } label: { pill("Check engine again") }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
             if !model.attachments.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
@@ -1098,11 +1399,20 @@ struct ChatView: View {
                 }
             }
             inputRow
+            // a local chat stays locked to its engine even before the router bound a session;
+            // no pick changes while a send is on its way
+            EnginePickerRow(engineID: $engineID, newSession: $model.newSession,
+                            lockedEngine: model.lockedEngine,
+                            lockedLocalOnly: model.localEngine != nil, lockedLabel: model.lockedLabel)
+                .disabled(model.isSending)
         }
         .padding(16)
         .background(Color.jarvisBackground.ignoresSafeArea())
         .preferredColorScheme(.dark)
-        .onAppear { model.open() }
+        .onAppear {
+            model.open()
+            if startsWithDraft { draftFocused = true }
+        }
         .onDisappear { model.close() }
         .attachmentPickers(photos: $showPhotos, files: $showFiles,
                            count: { model.attachments.count },
@@ -1164,10 +1474,15 @@ struct ChatView: View {
                 }
             }
         case .jarvis:
-            MarkdownText(text: line.text)
-                .font(.body)
-                .foregroundColor(.jarvisText)
-                .textSelection(.enabled)
+            VStack(alignment: .leading, spacing: 4) {
+                MarkdownText(text: line.text)
+                    .font(.body)
+                    .foregroundColor(.jarvisText)
+                    .textSelection(.enabled)
+                if let note = EngineStore.upstreamNote(line.upstream) {
+                    Text(note).font(.caption).foregroundColor(.jarvisMuted)
+                }
+            }
         case .status:
             Text(line.text)
                 .font(.system(size: 12, design: .monospaced))
@@ -1385,18 +1700,25 @@ struct MarkdownText: View {
             Rectangle().fill(Color.jarvisMuted.opacity(0.4)).frame(height: 1)
         case .table(let header, let rows):
             // Columns are capped so long cells wrap; wide tables scroll sideways.
+            // Each column gets a fixed width (see columnWidths) and each cell its full
+            // height, so long cells wrap onto more lines instead of ending in "...".
+            let widths = Self.columnWidths(header: header, rows: rows)
             ScrollView(.horizontal, showsIndicators: false) {
                 Grid(alignment: .topLeading, horizontalSpacing: 12, verticalSpacing: 8) {
                     GridRow {
-                        ForEach(Array(header.enumerated()), id: \.offset) { _, cell in
-                            Text(Self.inline(cell)).font(.subheadline.bold()).frame(maxWidth: 240, alignment: .leading)
+                        ForEach(Array(header.enumerated()), id: \.offset) { i, cell in
+                            Text(Self.inline(cell)).font(.subheadline.bold())
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(width: widths[i], alignment: .leading)
                         }
                     }
                     ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
                         Divider().gridCellUnsizedAxes(.horizontal)
                         GridRow {
-                            ForEach(Array(row.enumerated()), id: \.offset) { _, cell in
-                                Text(Self.inline(cell)).font(.subheadline).frame(maxWidth: 240, alignment: .leading)
+                            ForEach(Array(row.enumerated()), id: \.offset) { i, cell in
+                                Text(Self.inline(cell)).font(.subheadline)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .frame(width: widths[min(i, widths.count - 1)], alignment: .leading)
                             }
                         }
                     }
@@ -1404,6 +1726,22 @@ struct MarkdownText: View {
                 .padding(10)
             }
             .background(RoundedRectangle(cornerRadius: 8).fill(Color.jarvisSurface))
+        }
+    }
+
+    /// Column width = its widest cell on one line, capped at 240pt so long cells wrap.
+    /// A fixed width is needed: the sideways ScrollView measures its height with no width
+    /// proposal, so a maxWidth-only cell measured one line tall and the rest was cut off.
+    static func columnWidths(header: [String], rows: [[String]]) -> [CGFloat] {
+        let body = UIFont.preferredFont(forTextStyle: .subheadline)
+        let bold = UIFont(descriptor: body.fontDescriptor.withSymbolicTraits(.traitBold) ?? body.fontDescriptor, size: 0)
+        func width(_ cell: String, _ font: UIFont) -> CGFloat {
+            let plain = String(inline(cell).characters) as NSString
+            return ceil(plain.size(withAttributes: [.font: font]).width) + 1
+        }
+        return header.indices.map { i in
+            let cells = [width(header[i], bold)] + rows.compactMap { i < $0.count ? width($0[i], body) : nil }
+            return min(240, cells.max() ?? 0)
         }
     }
 
@@ -1543,4 +1881,757 @@ private final class WeakScriptHandler: NSObject, WKScriptMessageHandler {
                                didReceive message: WKScriptMessage) {
         target?.userContentController(userContentController, didReceive: message)
     }
+}
+
+// MARK: - Session cards (gateway/cards.py, owner ask 2026-10-21)
+//
+// A session declares what it needs with `jarvis-card` on the box; the gateway
+// adds it to every /central/sessions row as `card`. The board shows a compact
+// block under the card, the Recap the full one: the ask with buttons that fit
+// it, files (markdown/PDF/image), links, child sessions and the owner's last
+// message with its delivery status.
+
+struct CardInfo: Decodable, Equatable {
+    struct Answered: Decodable, Equatable {
+        let answer: String?
+        let text: String?
+        let at: String?
+    }
+
+    struct Need: Decodable, Equatable {
+        let id: String
+        let kind: String
+        let question: String
+        let options: [String]?
+        let items: [String]?
+        let fileId: String?
+        let at: String?
+        let answered: Answered?
+    }
+
+    struct File: Decodable, Equatable, Identifiable {
+        let id: String
+        let name: String?
+        let title: String?
+        let type: String?
+        let view: String?
+        let size: Int?
+
+        var label: String { title ?? name ?? "File" }
+        var icon: String {
+            switch view {
+            case "pdf": return "doc.richtext"
+            case "image": return "photo"
+            case "markdown": return "doc.text"
+            default: return "doc.plaintext"
+            }
+        }
+    }
+
+    struct Link: Decodable, Equatable {
+        let url: String
+        let title: String?
+    }
+
+    struct Child: Decodable, Equatable, Identifiable {
+        let sessionId: String
+        let what: String?
+        let title: String?
+        let phase: String?
+        let health: String?
+        let onBoard: Bool?
+
+        var id: String { sessionId }
+    }
+
+    struct Parent: Decodable, Equatable {
+        let sessionId: String
+        let title: String?
+        let onBoard: Bool?
+    }
+
+    struct Receipt: Decodable, Equatable {
+        let text: String
+        let at: String?
+        let status: String
+
+        /// sent -> received (or queued behind the current step) -> being worked on -> answered.
+        var label: (text: String, icon: String, color: Color) {
+            switch status {
+            case "sent": return ("Sending", "paperplane", .jarvisMuted)
+            case "queued": return ("Received, after the current step", "tray.full", .jarvisMuted)
+            case "working": return ("Being worked on", "gearshape", .centralGreen)
+            case "answered": return ("Answered", "checkmark.circle", .centralGreen)
+            case "failed": return ("Not delivered, send again", "exclamationmark.triangle", .jarvisDanger)
+            default: return ("Received", "checkmark", .jarvisText)
+            }
+        }
+    }
+
+    /// Live step progress (`card.steps`, gateway/cards.py): the named steps a
+    /// task walks through, which one is active now, and whether the whole
+    /// session is done. Absent or null for cards without steps.
+    struct Steps: Decodable, Equatable {
+        struct Item: Decodable, Equatable {
+            let name: String
+            let status: String
+            let detail: String?
+        }
+
+        let items: [Item]
+        let current: Int
+        let total: Int
+        let active: String?
+        let finished: Bool
+        let sessionDone: Bool?
+        let updatedAt: String?
+
+        /// The first still-open step, shown as "Next:" when nothing is active.
+        var nextName: String {
+            items.first { $0.status == "todo" }?.name ?? ""
+        }
+
+        /// The step running now; nil when none is (the gateway's `active` then names the next todo).
+        var activeName: String? {
+            items.first { $0.status == "active" }?.name
+        }
+
+        /// VoiceOver text for the collapsed row.
+        var accessibilityLabel: String {
+            if finished { return "All \(total) steps done" }
+            if let name = activeName { return "Step \(current) of \(total): \(name)" }
+            return "\(current) of \(total) done, next: \(nextName)"
+        }
+    }
+
+    let need: Need?
+    let files: [File]?
+    let links: [Link]?
+    let children: [Child]?
+    let parent: Parent?
+    let receipt: Receipt?
+    let doing: String?
+    let steps: Steps?
+
+    var hasContent: Bool {
+        need != nil || !(files ?? []).isEmpty || !(links ?? []).isEmpty
+            || !(children ?? []).isEmpty || parent != nil || receipt != nil
+            || !(steps?.items ?? []).isEmpty
+    }
+
+    /// The buttons a session's ask gets; nil label = opens the chat composer instead.
+    static func buttons(for need: Need) -> [(label: String, sends: Bool)] {
+        switch need.kind {
+        case "approve": return [("Approve", true), ("Revise", false)]
+        case "preview": return [("Looks good", true), ("Change it", false)]
+        case "yesno": return [("Yes", true), ("No", true)]
+        case "choice": return (need.options ?? []).map { (label: $0, sends: true) } + [(label: "Something else", sends: false)]
+        case "checklist": return [("Send results", true), ("Add a note", false)]
+        case "hardware": return [("Open in Hardware Mode", false), ("Reply", false)]
+        case "mac": return [("Free", true), ("Message", false)]  // Message opens a field on the card
+        default: return [("OK", true), ("Reply", false)]
+        }
+    }
+}
+
+/// Step progress on a session card (`card.steps`): one collapsed row
+/// ("3/4  Render hook video") with a thin progress bar; tapping opens the
+/// full step list. Done sessions fade back so the live card stands out.
+struct StepsView: View {
+    let steps: CardInfo.Steps
+    let compact: Bool
+    @State private var expanded: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    /// `expanded` seeds the initial fold state; later card refreshes keep it.
+    init(steps: CardInfo.Steps, compact: Bool, expanded: Bool = false) {
+        self.steps = steps
+        self.compact = compact
+        _expanded = State(initialValue: expanded)
+    }
+
+    /// Bar fill as 0...1; the whole track goes green when the session finished.
+    private var fraction: Double {
+        steps.finished ? 1 : min(1, max(0, Double(steps.current) / Double(max(1, steps.total))))
+    }
+
+    private var headline: String {
+        if steps.finished { return "All steps done" }
+        return steps.activeName ?? "Next: \(steps.nextName)"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                expanded.toggle()
+            } label: {
+                HStack(spacing: 6) {
+                    Text("\(steps.current)/\(steps.total)")
+                        .font(.subheadline.weight(.semibold).monospacedDigit())
+                        .foregroundColor(.jarvisAccent)
+                        .opacity(steps.sessionDone == true ? 0.75 : 1)  // AA on the dark card
+                    Text(headline)
+                        .font(.subheadline)
+                        .foregroundColor(.jarvisText)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 8)
+                    Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                        .font(.footnote.weight(.medium))
+                        .foregroundColor(.jarvisMuted)
+                }
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel((steps.sessionDone == true ? "Session finished. " : "") + steps.accessibilityLabel)
+            .accessibilityValue(expanded ? "expanded" : "collapsed")
+            .accessibilityAddTraits(.isButton)
+            bar
+            if expanded {
+                list
+            }
+        }
+    }
+
+    /// A finished session fades only its count (to 0.75, above) and bar, so the step names keep full contrast.
+    private var dim: Double { steps.sessionDone == true ? 0.55 : 1 }
+
+    private var bar: some View {
+        GeometryReader { geo in
+            Capsule()
+                .fill(Color.jarvisMuted.opacity(0.25))
+                .overlay(alignment: .leading) {
+                    Capsule()
+                        .fill(steps.finished ? Color.centralGreen : Color.jarvisAccent)
+                        .frame(width: geo.size.width * fraction)
+                }
+        }
+        .frame(height: 3)
+        .opacity(dim)
+        .animation(steps.sessionDone == true || reduceMotion ? nil : .easeOut(duration: 0.25), value: fraction)
+        .accessibilityHidden(true)
+    }
+
+    private var list: some View {
+        let shown = compact && steps.items.count > 8 ? Array(steps.items.prefix(8)) : steps.items
+        return VStack(alignment: .leading, spacing: 6) {
+            ForEach(Array(shown.enumerated()), id: \.offset) { _, item in
+                itemRow(item)
+            }
+            if shown.count < steps.items.count {
+                Text("+\(steps.items.count - shown.count) more")
+                    .font(.footnote)
+                    .foregroundColor(.jarvisMuted)
+            }
+        }
+        .padding(.top, 2)
+    }
+
+    @ViewBuilder
+    private func itemRow(_ item: CardInfo.Steps.Item) -> some View {
+        switch item.status {
+        case "done":
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Image(systemName: "checkmark.circle.fill").foregroundColor(.jarvisMuted)
+                Text(item.name).foregroundColor(.jarvisMuted)
+            }
+            .font(.subheadline)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Done: \(item.name)")
+        case "active":
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Image(systemName: "circle.circle").foregroundColor(.jarvisAccent).font(.subheadline)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(item.name).font(.subheadline.weight(.semibold)).foregroundColor(.jarvisText)
+                    if let detail = item.detail, !detail.isEmpty {
+                        Text(detail).font(.footnote).foregroundColor(.jarvisMuted)
+                    }
+                }
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Now: \(item.name)\(detailSuffix(item))")
+        default:
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Image(systemName: "circle").foregroundColor(Color.jarvisMuted.opacity(0.6))
+                Text(item.name).foregroundColor(Color.jarvisMuted)
+            }
+            .font(.subheadline)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("To do: \(item.name)")
+        }
+    }
+
+    private func detailSuffix(_ item: CardInfo.Steps.Item) -> String {
+        if let detail = item.detail, !detail.isEmpty { return ", \(detail)" }
+        return ""
+    }
+}
+
+/// Which card file is open in the viewer.
+struct CardFileTarget: Identifiable {
+    let sessionID: String
+    let file: CardInfo.File
+    var id: String { file.id }
+}
+
+/// The Message field of a `mac` ask. It belongs to one ask (need id): a re-posted
+/// ask opens empty and closed, and a sent message is cleared.
+struct MacMessageDraft: Equatable {
+    static let maxLength = 300  // the gateway keeps the first 300 characters
+    private(set) var needID: String?
+    private(set) var isOpen = false
+    var text = "" { didSet { if text.count > Self.maxLength { text = String(text.prefix(Self.maxLength)) } } }
+
+    func isOpen(for id: String) -> Bool { isOpen && needID == id }
+    mutating func open(for id: String) {
+        if needID != id { needID = id; text = "" }
+        isOpen = true
+    }
+    /// Cancel: closed, the text kept for this same ask.
+    mutating func cancel() { isOpen = false }
+    mutating func sent() { isOpen = false; text = "" }
+}
+
+struct CardExtras: View {
+    let session: CentralSession
+    let card: CardInfo
+    @ObservedObject var model: SessionsModel
+    let compact: Bool
+    let openChat: (ChatTarget) -> Void
+    let openFile: (CardFileTarget) -> Void
+    let openSession: (String) -> Void
+    /// Opens Hardware Mode for this session (card ask kind `hardware`); default no-op
+    /// for callers whose view cannot present it.
+    let openHardware: (HWTarget) -> Void
+    @State private var sending: String?
+    @State private var error: String?
+    @State private var checked: [Bool] = []
+    @State private var draft: MacMessageDraft
+
+    /// `messageOpen` is for the snapshot test only; the app always starts closed.
+    init(session: CentralSession, card: CardInfo, model: SessionsModel, compact: Bool,
+         openChat: @escaping (ChatTarget) -> Void, openFile: @escaping (CardFileTarget) -> Void,
+         openSession: @escaping (String) -> Void,
+         openHardware: @escaping (HWTarget) -> Void = { _ in }, messageOpen: Bool = false) {
+        var draft = MacMessageDraft()
+        if messageOpen, let id = card.need?.id { draft.open(for: id) }
+        _draft = State(initialValue: draft)
+        self.session = session
+        self.card = card
+        self.model = model
+        self.compact = compact
+        self.openChat = openChat
+        self.openFile = openFile
+        self.openSession = openSession
+        self.openHardware = openHardware
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            // First child on every refresh, so its fold state survives the 5 s poll.
+            if let steps = card.steps, !steps.items.isEmpty {
+                // The open-session sheet shows every step; list cards start folded.
+                StepsView(steps: steps, compact: compact, expanded: !compact)
+            }
+            if let need = card.need {
+                needView(need)
+            }
+            let files = (card.files ?? []).filter { $0.id != card.need?.fileId || card.need?.answered != nil }
+            if !files.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(compact ? Array(files.suffix(2)) : files) { file in
+                            Button {
+                                openFile(CardFileTarget(sessionID: session.sessionId, file: file))
+                            } label: {
+                                chip(file.label, icon: file.icon)
+                            }
+                        }
+                    }
+                }
+            }
+            if !compact {
+                ForEach(Array((card.links ?? []).enumerated()), id: \.offset) { _, link in
+                    if let url = URL(string: link.url), url.scheme == "https" {
+                        Link(destination: url) { chip(link.title ?? link.url, icon: "link") }
+                    }
+                }
+            }
+            if let parent = card.parent {
+                Button {
+                    if parent.onBoard == true { openSession(parent.sessionId) }
+                } label: {
+                    relation("Part of", title: parent.title, id: parent.sessionId, icon: "arrow.turn.left.up")
+                }
+                .disabled(parent.onBoard != true)
+            }
+            let children = card.children ?? []
+            if !children.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(children.count == 1 ? "Handed to 1 session" : "Handed to \(children.count) sessions")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(.jarvisMuted)
+                    ForEach(compact ? Array(children.prefix(2)) : children) { child in
+                        Button {
+                            if child.onBoard == true { openSession(child.sessionId) }
+                        } label: {
+                            relation(child.what.flatMap { $0.isEmpty ? nil : $0 } ?? "Helper",
+                                     title: child.title, id: child.sessionId,
+                                     icon: child.phase == "done" ? "checkmark.circle" : "arrow.turn.down.right")
+                        }
+                        .disabled(child.onBoard != true)
+                    }
+                }
+            }
+            if let receipt = card.receipt {
+                receiptView(receipt)
+            }
+            if let error = error {
+                Text(error).font(.footnote).foregroundColor(.jarvisDanger).lineLimit(2)
+            }
+        }
+        .padding(compact ? 10 : 0)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(compactBackground)
+    }
+
+    @ViewBuilder
+    private var compactBackground: some View {
+        if compact {
+            RoundedRectangle(cornerRadius: 10).fill(Color.jarvisSurface.opacity(0.6))
+        }
+    }
+
+    @ViewBuilder
+    private func needView(_ need: CardInfo.Need) -> some View {
+        if let answered = need.answered {
+            HStack(spacing: 6) {
+                Image(systemName: "checkmark.circle.fill").foregroundColor(.centralGreen)
+                Text(answered.answer == "reply" ? "You replied in the chat"
+                     : need.kind == "mac" && answered.answer == "Message" ? "You sent a message"
+                     : "You answered: \(answered.answer ?? "")")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundColor(.jarvisText)
+                    .lineLimit(1)
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 8) {
+                Label(need.question, systemImage: "hand.raised.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundColor(.jarvisAccent)
+                    .lineLimit(compact ? 3 : nil)
+                if let fid = need.fileId, let file = card.files?.first(where: { $0.id == fid }) {
+                    Button {
+                        openFile(CardFileTarget(sessionID: session.sessionId, file: file))
+                    } label: {
+                        Label("Read \(file.label)", systemImage: file.icon)
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .background(RoundedRectangle(cornerRadius: 10).stroke(Color.jarvisAccent, lineWidth: 1))
+                            .foregroundColor(.jarvisAccent)
+                    }
+                }
+                if need.kind == "checklist" {
+                    ForEach(Array((need.items ?? []).enumerated()), id: \.offset) { index, item in
+                        Toggle(isOn: checkBinding(index)) {
+                            Text(item).font(.subheadline).foregroundColor(.jarvisText)
+                        }
+                        .toggleStyle(CheckToggleStyle())
+                    }
+                }
+                buttonRows(need)
+                if need.kind == "mac" && draft.isOpen(for: need.id) {
+                    messageField(need)
+                }
+            }
+            .onAppear {
+                if checked.count != (need.items ?? []).count { checked = Array(repeating: false, count: (need.items ?? []).count) }
+            }
+        }
+    }
+
+    private func checkBinding(_ index: Int) -> Binding<Bool> {
+        Binding(get: { index < checked.count && checked[index] },
+                set: { value in
+                    if checked.count <= index { checked += Array(repeating: false, count: index + 1 - checked.count) }
+                    checked[index] = value
+                })
+    }
+
+    @ViewBuilder
+    private func buttonRows(_ need: CardInfo.Need) -> some View {
+        let buttons = CardInfo.buttons(for: need)
+        // Two short buttons sit side by side; longer lists (choices) and the long
+        // hardware label stack full width so the label never truncates.
+        if buttons.count == 2, need.kind != "hardware" {
+            HStack(spacing: 8) {
+                ForEach(Array(buttons.enumerated()), id: \.offset) { index, button in
+                    actionButton(need, button.label, sends: button.sends, primary: index == 0)
+                }
+            }
+        } else {
+            VStack(spacing: 8) {
+                ForEach(Array(buttons.enumerated()), id: \.offset) { index, button in
+                    actionButton(need, button.label, sends: button.sends,
+                                 primary: need.kind == "hardware" ? index == 0 : button.sends)
+                }
+            }
+        }
+    }
+
+    /// Inline field under the `mac` ask's buttons: the text is stored on the card
+    /// for the waiting tester to read, so it never opens the chat.
+    private func messageField(_ need: CardInfo.Need) -> some View {
+        let text = draft.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return VStack(alignment: .leading, spacing: 4) {
+            Text("Message for the tester")
+                .font(.footnote.weight(.semibold))
+                .foregroundColor(.jarvisText)
+                .accessibilityHidden(true)  // the field carries the same label
+            TextField("Message for the tester", text: $draft.text,
+                      prompt: Text("For example: give me 10 minutes").foregroundColor(.jarvisMuted), axis: .vertical)
+                .lineLimit(2...5)
+                .font(.subheadline)
+                .foregroundColor(.jarvisText)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .frame(minHeight: 44)
+                .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.08)))
+                .disabled(sending != nil)
+                .accessibilityLabel("Message for the tester")
+                .accessibilityHint("The waiting test reads it. Up to 300 characters.")
+            HStack(spacing: 8) {
+                Button {
+                    draft.cancel()
+                } label: {
+                    Text("Cancel")
+                        .font(.subheadline.weight(.bold))
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.08)))
+                        .foregroundColor(.jarvisText)
+                }
+                .disabled(sending != nil)
+                Button {
+                    Task {
+                        sending = "Send"
+                        error = await model.answer(sessionID: session.sessionId, needID: need.id,
+                                                   answer: "Message", note: text)
+                        if error == nil { draft.sent() }
+                        sending = nil
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        if sending == "Send" { ProgressView().tint(Color.black) }
+                        Text("Send")
+                    }
+                    .font(.subheadline.weight(.bold))
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .background(RoundedRectangle(cornerRadius: 10)
+                        .fill(text.isEmpty ? Color.jarvisAccent.opacity(0.4) : Color.jarvisAccent))
+                    .foregroundColor(Color.black)
+                }
+                .disabled(text.isEmpty || sending != nil)
+                .accessibilityHint(text.isEmpty ? "Write a message first" : "Sends the message to the waiting test")
+            }
+            .padding(.top, 4)
+        }
+    }
+
+    private func actionButton(_ need: CardInfo.Need, _ label: String, sends: Bool, primary: Bool) -> some View {
+        let opensHardware = need.kind == "hardware" && label == "Open in Hardware Mode"
+        let opensMessage = need.kind == "mac" && label == "Message"
+        return Button {
+            if opensMessage {
+                draft.open(for: need.id)
+            } else if opensHardware {
+                // No answer is posted here; the gateway's Hardware Mode report-back marks it done.
+                openHardware(HWTarget(id: session.sessionId, task: need.question))
+            } else if sends {
+                Task {
+                    sending = label
+                    error = await model.answer(sessionID: session.sessionId, needID: need.id,
+                                               answer: label, checked: checked)
+                    sending = nil
+                }
+            } else {
+                let prefix = need.kind == "approve" ? "Revise: " : need.kind == "checklist" ? "Test note: " : ""
+                openChat(ChatTarget(sessionID: session.sessionId, title: session.displayTask,
+                                    engine: session.engine, draft: prefix, localOnly: session.localOnly == true))
+            }
+        } label: {
+            HStack(spacing: 6) {
+                if sending == label { ProgressView().tint(primary ? Color.black : Color.jarvisAccent) }
+                if opensHardware { Image(systemName: "wrench.and.screwdriver") }
+                Text(label).lineLimit(1).minimumScaleFactor(0.85)
+            }
+            .font(.subheadline.weight(.bold))
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .background(RoundedRectangle(cornerRadius: 10).fill(primary ? Color.jarvisAccent : Color.white.opacity(0.08)))
+            .foregroundColor(primary ? Color.black : Color.jarvisText)
+        }
+        .disabled(sending != nil)
+        .accessibilityHint(opensHardware ? need.question
+                           : opensMessage ? "Opens a field to write to the waiting test"
+                           : need.kind == "mac" ? "Tells the waiting test the Mac is free"
+                           : sends ? "Sends \(label) to the session"
+                           : "Opens the chat to write what to change")
+    }
+
+    private func chip(_ text: String, icon: String) -> some View {
+        Label(text, systemImage: icon)
+            .font(.footnote.weight(.medium))
+            .lineLimit(1)
+            .padding(.horizontal, 10)
+            .frame(minHeight: 32)
+            .background(Capsule().fill(Color.white.opacity(0.08)))
+            .foregroundColor(.jarvisText)
+    }
+
+    private func relation(_ label: String, title: String?, id: String, icon: String) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: icon).foregroundColor(.centralPurple)
+            Text(label).font(.footnote.weight(.semibold)).foregroundColor(.jarvisText).lineLimit(1)
+            Text(title.flatMap { $0.isEmpty ? nil : $0 } ?? String(id.prefix(8)))
+                .font(.footnote)
+                .foregroundColor(.jarvisMuted)
+                .lineLimit(1)
+            Spacer(minLength: 0)
+            Image(systemName: "chevron.right").font(.caption).foregroundColor(.jarvisMuted)
+        }
+        .frame(minHeight: 32)
+        .contentShape(Rectangle())
+    }
+
+    private func receiptView(_ receipt: CardInfo.Receipt) -> some View {
+        let label = receipt.label
+        return HStack(spacing: 6) {
+            Image(systemName: label.icon).foregroundColor(label.color).font(.caption)
+            Text("You: \u{201C}\(receipt.text)\u{201D}")
+                .font(.footnote)
+                .foregroundColor(.jarvisMuted)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            Text(label.text)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(label.color)
+                .lineLimit(1)
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// Checkbox look for the "test this on your phone" list.
+struct CheckToggleStyle: ToggleStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        Button {
+            configuration.isOn.toggle()
+        } label: {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Image(systemName: configuration.isOn ? "checkmark.square.fill" : "square")
+                    .foregroundColor(configuration.isOn ? .centralGreen : .jarvisMuted)
+                configuration.label
+                Spacer(minLength: 0)
+            }
+            .frame(minHeight: 32)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// A card file, fetched with the ios token (never a bare URL): markdown is
+/// rendered (headings, lists, tables), PDFs in PDFKit, images fit to width.
+struct CardFileView: View {
+    let target: CardFileTarget
+    @Environment(\.dismiss) private var dismiss
+    @State private var data: Data?
+    @State private var error: String?
+
+    init(target: CardFileTarget, preloaded: Data? = nil) {
+        self.target = target
+        _data = State(initialValue: preloaded)
+    }
+
+    var body: some View {
+        NavigationView {
+            Group {
+                if let data = data {
+                    Self.content(data, view: target.file.view)
+                } else if let error = error {
+                    Text(error).foregroundColor(.jarvisDanger).padding(16)
+                } else {
+                    ProgressView()
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color.jarvisBackground.ignoresSafeArea())
+            .navigationTitle(target.file.label)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close") { dismiss() }
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+        .task {
+            guard data == nil else { return }
+            do {
+                data = try await Central.data(Central.request(
+                    "/central/cards/\(target.sessionID)/files/\(target.file.id)", timeout: 60))
+            } catch is CancellationError {
+                return
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    @ViewBuilder
+    static func content(_ data: Data, view: String?) -> some View {
+        switch view {
+        case "pdf":
+            PDFKitView(data: data)
+        case "image":
+            if let image = UIImage(data: data) {
+                ScrollView {
+                    Image(uiImage: image).resizable().scaledToFit()
+                }
+            } else {
+                Text("This image can't be shown.").foregroundColor(.jarvisMuted)
+            }
+        case "markdown":
+            ScrollView {
+                MarkdownText(text: String(decoding: data, as: UTF8.self))
+                    .foregroundColor(.jarvisText)
+                    .padding(16)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        default:
+            ScrollView {
+                Text(String(decoding: data, as: UTF8.self))
+                    .font(.system(.footnote, design: .monospaced))
+                    .foregroundColor(.jarvisText)
+                    .textSelection(.enabled)
+                    .padding(16)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+}
+
+struct PDFKitView: UIViewRepresentable {
+    let data: Data
+
+    func makeUIView(context: Context) -> PDFView {
+        let view = PDFView()
+        view.autoScales = true
+        view.backgroundColor = .black
+        view.document = PDFDocument(data: data)
+        return view
+    }
+
+    func updateUIView(_ uiView: PDFView, context: Context) {}
 }

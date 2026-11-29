@@ -35,6 +35,8 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/screen/minipc")
 
+# Deployment-private upstream URLs: env only (see .env.example), no hardcoded
+# default. Unset -> None, and every consumer fails loudly naming the var.
 MINIPC_NOVNC_BASE = os.environ.get("MINIPC_NOVNC_BASE", "").strip().rstrip("/") or None
 MINIPC_VNC_WS = os.environ.get("MINIPC_VNC_WS", "").strip() or None
 
@@ -79,6 +81,12 @@ async def _fetch(path: str) -> tuple[int, bytes]:
         return resp.status_code, resp.content
 
 
+def _require_novnc_base() -> None:
+    if not MINIPC_NOVNC_BASE:
+        raise HTTPException(status_code=503,
+                            detail="MINIPC_NOVNC_BASE is not set (copy .env.example to .env)")
+
+
 @router.get("/novnc/{path:path}")
 async def novnc_asset(request: Request, path: str) -> Response:
     screen._require(request)
@@ -89,9 +97,7 @@ async def novnc_asset(request: Request, path: str) -> Response:
         raise HTTPException(status_code=404, detail=NOVNC_NOT_FOUND)
     if path in _cache:
         return Response(_cache[path], media_type="text/javascript")
-    if not MINIPC_NOVNC_BASE:
-        raise HTTPException(status_code=503,
-                            detail="MINIPC_NOVNC_BASE is not set (copy .env.example to .env)")
+    _require_novnc_base()
     try:
         status, body = await _fetch(path)
     except Exception:

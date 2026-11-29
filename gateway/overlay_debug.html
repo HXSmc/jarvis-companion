@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="Step-by-step log of recent Jarvis voice turns on this Mac.">
+<title>Jarvis voice debug</title>
+<style>
+  /* Hallmark · shape: app screen · posture: restrained · hero: none · nav: header · footer: none */
+  :root { color-scheme: dark; --ok: #5ad19a; --bad: #ff6b6b; --dim: #8a93a3; --line: #262b35;
+          --bg: #0f1218; --bg-glass: #0f1218ee; --fg: #e6e9ef; --quote: #ffd479; }
+  html, body { overflow-x: clip; }
+  body { margin: 0; font: 14px/1.45 -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+         background: var(--bg); color: var(--fg); }
+  header { position: sticky; top: 0; background: var(--bg-glass); border-bottom: 1px solid var(--line);
+           padding: 12px 20px; display: flex; gap: 24px; align-items: baseline; flex-wrap: wrap; }
+  h1 { font-size: 16px; margin: 0; text-wrap: balance; }
+  #listener, #status { color: var(--dim); }
+  main { padding: 12px 20px 40px; max-width: 980px; margin: 0 auto; }
+  .turn { border: 1px solid var(--line); border-radius: 10px; margin: 12px 0; padding: 12px 16px; }
+  .turn.err { border-color: var(--bad); }
+  .when { color: var(--dim); font-size: 12px; margin-bottom: 8px; }
+  ol { margin: 0; padding: 0; list-style: none; }
+  li { display: grid; grid-template-columns: 110px 70px 1fr; gap: 12px; padding: 4px 0; }
+  .step { font-weight: 600; }
+  .t { color: var(--dim); font-variant-numeric: tabular-nums; }
+  .fail .step, .fail .v { color: var(--bad); }
+  .v { word-break: break-word; }
+  q { color: var(--quote); }
+  .empty { color: var(--dim); padding: 32px 0; }
+  #gate { color: var(--dim); max-width: 980px; margin: 8px auto 0; padding: 0 20px; font-size: 12px; }
+  #setup { color: var(--bad); max-width: 980px; margin: 12px auto 0; padding: 0 20px; }
+  #setup span { display: block; }
+  #setup .ok { color: var(--dim); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Jarvis voice debug</h1>
+  <span id="listener">wake listener: …</span>
+  <span id="status">connecting…</span>
+</header>
+<p id="setup" hidden></p>
+<p id="gate" hidden></p>
+<main id="turns"><p class="empty">No turns yet. Say “Hey Jarvis …”.</p></main>
+<script>
+"use strict";
+// Token comes from the URL fragment (never sent to the server), then leaves the address bar.
+const fromHash = new URLSearchParams(location.hash.slice(1)).get("token");
+if (fromHash) { sessionStorage.setItem("overlayToken", fromHash); history.replaceState(null, "", location.pathname); }
+const token = sessionStorage.getItem("overlayToken");
+
+const LABEL = { wake: "wake heard", voice: "voice received", transcribed: "transcribed",
+                intent: "intent", spoke: "Jarvis spoke", done: "response done",
+                no_speech: "no speech", app_error: "app error",
+                agent: "agent started", agent_tool: "agent tool", agent_confirm: "confirmation",
+                agent_progress: "progress line", lines: "line highlight", editor_scroll: "editor scroll",
+                repo_pick: "repo picked", hunk: "change list", media: "media",
+                incomplete: "waiting for more", continued: "continued after a pause",
+                followup_dropped: "follow-up dropped", followup_closed: "follow-up window closed",
+                card_size: "card size", card_remove: "card remove", answer: "answer check", sessions: "sessions",
+                session_start: "session start", session_stop: "session stop", session_answer: "session answered",
+                memory: "memory", workspace: "workspace",
+                barge_in: "barge-in", barge_aec: "echo canceller", barge_gate: "barge-in gate",
+                barge_check: "barge-in check",
+                wake_ignored: "wake ignored", playback: "playback", barge_turn: "barge-in turn",
+                wake_capture: "wake mic capture", mic_signal: "mic signal",
+                cmd_run: "command run",
+                geo: "map / transit", video_ask: "video question", watch_job: "watch job",
+                link_dropped: "link card dropped", web_card: "web card",
+                draw: "drawing", chart: "chart card", intent_pick: "intent pick",
+                model3d: "3D object", place: "place search" };
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+
+function describe(s) {
+  switch (s.step) {
+    case "wake": return s.detail ? s.detail : `score ${s.score ?? "?"} (${s.source})` + (s.again ? ` · heard again ${s.again}× (kept listening)` : "");
+    case "voice": return (s.followup ? "follow-up, no wake word · " : "") + (s.barge_in ? "barge-in · " : "")
+                       + `${s.audio_ms != null ? (s.audio_ms / 1000).toFixed(1) + " s of audio" : "audio length unknown"}`
+                       + (s.stt_final_ms != null ? `, STT final ${Math.round(s.stt_final_ms)} ms` : "")
+                       + (s.level != null ? ` · level ${s.level}` : "") + (s.conf != null ? ` · confidence ${s.conf}` : "")
+                       + (s.stt ? ` · ${s.stt}` : "");
+    case "followup_dropped": return `reason=${s.reason ?? "short"} level=${s.level ?? "-"} conf=${s.conf ?? "-"} ${s.detail || ""}`;
+    case "transcribed": return null;  // rendered as a quote
+    case "continued": return `as one request: "${s.text}"`;
+    case "intent": return s.kind + (s.arg ? ` → ${s.arg}` : "");
+    case "followup_closed": return s.detail || "no follow-up window left open";
+    case "card_size": return s.detail || `action=${s.action ?? "?"} card=${s.card ?? "none"} match=${s.match ?? "none"}`;
+    case "card_remove": return s.detail || (s.cards != null ? `cards=${s.cards}` : `card=${s.card ?? "none"}`)
+                               + ` match=${s.match ?? "none"}`;
+    case "answer": return [s.claim != null ? `claim=${s.claim}` : "",
+                           s.note != null ? `note=${s.note}` + (s.sentences != null ? ` sentences=${s.sentences}` : "") : ""]
+                          .filter(Boolean).join(" ") || s.detail || "";
+    case "sessions": return s.detail || "";
+    case "layout": return s.detail || [`mode=${s.mode ?? "?"}`, s.state ? `state=${s.state}` : "",
+      s.reason ? `reason=${s.reason}` : ""].filter(Boolean).join(" ");
+    case "session_start": case "session_stop": case "session_answer": case "memory": case "workspace":
+      return s.detail || "";
+    case "barge_in": case "barge_aec": case "barge_gate":
+    case "wake_ignored": case "playback": return s.detail || "";
+    case "barge_turn": case "mic_signal": case "barge_check": return s.detail || "";
+    case "cmd_run": return s.detail || "";
+    case "geo": case "video_ask": case "watch_job": case "link_dropped": case "web_card":
+    case "draw": case "chart": case "intent_pick": case "model3d": return s.detail || "";
+    case "spoke": return null;
+    case "agent_progress": return null;  // rendered as a quote
+    case "agent": return s.detail || (s.cold ? "cold start" : "warm") + (s.repo ? ` · repo ${s.repo}` : "");
+    case "agent_tool": return `${s.tool} · ${s.decision}` + (s.kind ? ` · ${s.kind}` : "") +
+                              (s.reason ? ` · ${s.reason}` : "") + (s.ms != null ? ` · ${s.ms} ms` : "");
+    case "agent_confirm": return s.state;
+    case "done": return `${s.cards} cards` + (s.media ? ` (${s.media} media)` : "") + `, ${s.shapes} shapes` + (s.lines ? `, ${s.lines} line highlights` : "") +
+                        (s.first_audio_ms != null ? `, first audio ${s.first_audio_ms} ms` : ", no audio") +
+                        (s.total_s != null ? `, total ${s.total_s} s` : "") +
+                        (s.error ? `, ERROR: ${s.error}` : "") +
+                        (s.agent_first_progress_s != null || s.agent_total_s != null
+                          ? `, first progress ${s.agent_first_progress_s ?? "?"} s, agent ${s.agent_total_s ?? "?"} s` : "") +
+                        (s.agent_first_token_s != null ? `, first model token ${s.agent_first_token_s} s` : "") +
+                        (s.agent_first_tool_s != null ? `, first tool ${s.agent_first_tool_s} s` : "") +
+                        (s.agent_cold ? ", cold" : "");
+    default: return s.detail || "";
+  }
+}
+
+function render(data) {
+  const l = data.listener || {};
+  let lt = `wake listener: ${l.state || "?"}`;
+  if (l.mic) lt += ` · mic ${l.mic}`;
+  if (l.peak_level_10s != null) lt += ` · last 10 s: level ${l.peak_level_10s}, best score ${l.peak_score_10s}`;
+  const lis = document.getElementById("listener");
+  lis.textContent = lt;
+  lis.style.color = l.state === "listening" ? "var(--ok)" : "var(--bad)";
+  const setup = document.getElementById("setup");
+  const ok = data.setup || {};
+  const rows = [];  // [text, healthy]: a working setup is dim, only a missing one is red
+  if (ok.code_cli === false) rows.push(["VS Code command line tool (code) missing: the editor will not scroll", false]);
+  if (ok.vault === false) rows.push(["Notes vault not set (OVERLAY_VAULT): notes questions will not find your notes", false]);
+  else if (ok.vault) rows.push([`Notes vault set; excluded: ${(ok.vault_excluded || []).join(", ")}`, true]);
+  if (ok.barge_in === false) rows.push(["barge-in: off (OVERLAY_BARGE_IN=0 in the repo .env)", false]);
+  else if (ok.barge_mode === "aec") rows.push(["barge-in: on (echo canceller on speakers; headphones as before)", true]);
+  else if (ok.barge_in) rows.push(["barge-in: on with headphones, off on speakers", true]);
+  if (ok.sessions_access === false) rows.push(["Sessions access: not set (run the installer)", false]);
+  if (ok.intent_pick === false) rows.push(["Command pick: word rules only (intent_pick off in voice settings)", false]);
+  else if (ok.intent_pick) rows.push(["Command pick: the model picks, word rules as fallback", true]);
+  if (typeof ok.facts === "string") rows.push([`Fact sheet: ${ok.facts}`, ok.facts === "vault ok"]);
+  setup.hidden = rows.length === 0;
+  setup.replaceChildren(...rows.map(([text, healthy]) => {
+    const line = document.createElement("span");
+    line.textContent = text;
+    if (healthy) line.className = "ok";
+    return line;
+  }));
+  const g = data.speech_gate;
+  const gate = document.getElementById("gate");
+  gate.hidden = !g;
+  if (g) gate.textContent = `speech gate: follow-up voice at ${g.followup_level_ratio} of your wake level (at least ${g.followup_min_level}) for ${g.followup_min_voiced_ms} ms`
+    + ` (OVERLAY_FOLLOWUP_LEVEL_RATIO, OVERLAY_FOLLOWUP_MIN_LEVEL, OVERLAY_FOLLOWUP_MIN_VOICED_MS), confidence ${g.followup_min_conf} (OVERLAY_FOLLOWUP_MIN_CONF),`
+    + ` room tail after a request at ${g.tail_level_ratio} of its loudest voice (OVERLAY_TAIL_LEVEL_RATIO). Set in the repo .env, then restart the service.`;
+
+  const root = document.getElementById("turns");
+  root.replaceChildren();
+  if (!data.turns.length) { root.append(el("p", "empty", "No turns yet. Say “Hey Jarvis …”.")); return; }
+  for (const turn of data.turns) {
+    const box = el("section", "turn");
+    const t0 = turn.steps.length ? turn.steps[0].at : 0;
+    box.append(el("div", "when", new Date(t0 * 1000).toLocaleTimeString()));
+    const ol = el("ol");
+    for (const s of turn.steps) {
+      const failed = (s.step === "done" && s.error) || s.step === "no_speech" || s.step === "app_error";
+      // red row, not a failed turn: a denied tool call, or a confirmation that did not go ahead
+      const denied = (s.step === "agent_tool" && s.decision === "deny")
+                     || (s.step === "agent_confirm" && s.state !== "asked" && s.state !== "allowed")
+                     || (s.step === "lines" && !String(s.detail || "").startsWith("ok"))
+                     || (s.step === "editor_scroll" && !String(s.detail || "").startsWith("code"));
+      if (failed) box.classList.add("err");
+      const li = el("li", failed || denied ? "fail" : "");
+      li.append(el("span", "step", LABEL[s.step] || s.step));
+      li.append(el("span", "t", `+${((s.at - t0)).toFixed(2)} s`));
+      const v = el("span", "v");
+      const d = describe(s);
+      if (d !== null) v.textContent = d;
+      if (s.step === "transcribed" || s.step === "agent_progress") v.append(el("q", "", s.text));
+      if (s.step === "spoke") { v.append(el("q", "", s.text)); v.append(s.audio_ms != null ? ` · audio at ${s.audio_ms} ms` : s.ms == null ? ` · ${s.note || "not spoken in a turn"}` : ` · text at ${s.ms} ms, no audio`); }
+      li.append(v);
+      ol.append(li);
+    }
+    box.append(ol);
+    root.append(box);
+  }
+}
+
+async function tick() {
+  const status = document.getElementById("status");
+  if (!token) { status.textContent = "no token: open this page with scripts/jarvis-overlay-debug.sh"; return; }
+  try {
+    const r = await fetch("/overlay/debug/turns", { headers: { Authorization: "Bearer " + token }, cache: "no-store" });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    render(await r.json());
+    status.textContent = "live · " + new Date().toLocaleTimeString();
+    status.style.color = "";
+  } catch (e) {
+    status.textContent = "service unreachable (" + e.message + ")";
+    status.style.color = "var(--bad)";
+  }
+}
+tick();
+setInterval(tick, 1500);
+// Safari slows timers in a background tab: a tab brought back after an install showed the old
+// setup rows until a reload (Mac run r2, F7). Read the service again the moment it is shown.
+document.addEventListener("visibilitychange", () => { if (!document.hidden) tick(); });
+window.addEventListener("pageshow", tick);
+</script>
+</body>
+</html>

@@ -25,8 +25,13 @@ jobs:
           # GENERATE_INFOPLIST_FILE=NO and this Info.plist has literal "1.0"/"1" values
           # (no $(MARKETING_VERSION) substitution), so the build-settings lever is a
           # no-op here -- PlistBuddy on the physical file is the correct lever.
-          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 1.0.${{ github.run_number }}" "$PLIST"
-          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${{ github.run_number }}" "$PLIST"
+          # +100: run_number restarted at 1 when the repo was recreated (2026-10-21);
+          # the phone already has 1.0.38, and AltStore only offers higher versions.
+          BUILD=$(( ${{ github.run_number }} + 100 ))
+          # 1.1 line from run 39 on (owner, 2026-10-23): 1.1.0, 1.1.1, ... (last 1.0 was 1.0.138).
+          # CFBundleVersion keeps counting up, so AltStore still sees every build as newer.
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 1.1.$(( ${{ github.run_number }} - 39 ))" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD" "$PLIST"
           /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$PLIST"
           /usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$PLIST"
 
@@ -61,6 +66,63 @@ jobs:
         with:
           name: JarvisCompanion-unsigned-ipa
           path: JarvisCompanion-unsigned.ipa
+          retention-days: 14
+
+      - name: Hardware Mode tests (XCTest on the simulator)
+        # Blocking: a red test means no green run, so the AltStore publisher skips it.
+        run: |
+          set -uo pipefail
+          UDID=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(dev["udid"] for devs in d["devices"].values() for dev in devs if dev["name"].startswith("iPhone")))')
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+          echo "--- simctl privacy services on this runner:"
+          xcrun simctl help privacy 2>&1 | sed -n '/service/,$p' | head -30 || true
+          # Mic/camera for the test host. simctl has no speech-recognition service, so copy the
+          # mic grant's row in this simulator's own TCC.db as kTCCServiceSpeechRecognition and reboot it.
+          APP=personal.jarvis.JarvisCompanion
+          xcrun simctl privacy "$UDID" grant microphone "$APP"  # its own row, to copy below
+          xcrun simctl privacy "$UDID" grant all "$APP" || echo "privacy grant all: not supported here"
+          DB="$HOME/Library/Developer/CoreSimulator/Devices/$UDID/data/Library/TCC/TCC.db"
+          sqlite3 "$DB" "CREATE TEMP TABLE t AS SELECT * FROM access WHERE service='kTCCServiceMicrophone' AND client='$APP' LIMIT 1; UPDATE t SET service='kTCCServiceSpeechRecognition'; INSERT OR REPLACE INTO access SELECT * FROM t;" \
+            || echo "speech grant via TCC.db failed: voice-in tests will skip"
+          sqlite3 "$DB" "SELECT service, auth_value FROM access WHERE client='$APP'" || true
+          xcrun simctl shutdown "$UDID" && xcrun simctl boot "$UDID" && xcrun simctl bootstatus "$UDID" -b > /dev/null
+          # Card + HUD screenshots (CardSnapshotTests, HUDCardSnapshotTests) land here; TEST_RUNNER_ passes them into the test process.
+          mkdir -p card-shots hud-shots
+          TEST_RUNNER_CARD_SHOTS_DIR="$PWD/card-shots" TEST_RUNNER_HUD_SHOTS_DIR="$PWD/hud-shots" xcodebuild test \
+            -project ios/JarvisCompanion/JarvisCompanion.xcodeproj \
+            -scheme JarvisCompanion \
+            -destination "id=$UDID" \
+            -derivedDataPath build-test \
+            CODE_SIGNING_ALLOWED=NO > hwmode-tests.log 2>&1
+          status=$?
+          grep -E "Test Case|Executed|error:|skipped|Skipped|STT |TTS " hwmode-tests.log || true
+          exit $status
+
+      - name: Upload Hardware Mode test log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hwmode-tests
+          path: hwmode-tests.log
+          retention-days: 14
+
+      - name: Upload session card screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: card-shots
+          path: card-shots/*.png
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload HUD card screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hud-shots
+          path: hud-shots/*.png
+          if-no-files-found: warn
           retention-days: 14
 
       - name: Build unsigned .app for iphonesimulator (Home screenshot)
