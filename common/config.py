@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -77,6 +78,25 @@ def read_section(path: str, heading: str = SECTION_HEADING) -> dict[str, str] | 
     return section
 
 
+# box-deploy (2026-11-29 rebuild): with no explicit path, a token is read from its own
+# 0600 file (written by the hub), never from the vault. Callers already fail closed on None.
+SECRETS_DIR = "~/.config/jarvis-gateway"
+SECRET_FILES = {"MINIPC_ROUTER_TOKEN": "~/.config/minipc-router/token"}
+
+
+def get_box_token(name: str) -> str | None:
+    if not re.fullmatch(r"[A-Za-z0-9_]+", name):
+        return None
+    path = os.path.expanduser(SECRET_FILES.get(name) or os.path.join(SECRETS_DIR, name))
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            value = f.read().strip()
+    except OSError:
+        logger.error("get_token: token file not readable: %s", path)
+        return None
+    return value or None
+
+
 def get_token(path: str | None = None, name: str = "token") -> str | None:
     """Read a bearer token from the vault markdown file at runtime.
 
@@ -85,7 +105,9 @@ def get_token(path: str | None = None, name: str = "token") -> str | None:
     for the phone-only token). Returns None on failure, logging which part was
     missing (file or token line) — never the value itself.
     """
-    vault = os.path.expanduser(path) if path is not None else os.path.expanduser(DEFAULT_VAULT_PATH)
+    if path is None:
+        return get_box_token(name)
+    vault = os.path.expanduser(path)
     section = read_section(vault)
     if section is None:  # unreadable file — already logged by read_section
         return None

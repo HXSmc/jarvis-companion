@@ -93,3 +93,17 @@ def test_ios_token_and_token_do_not_shadow_each_other(tmp_path):
     )
     assert config.get_token(path=path) == SHARED_TOKEN
     assert config.get_token(path=path, name="ios_token") == IOS_TOKEN
+
+
+def test_box_token_files_not_vault(tmp_path, monkeypatch):
+    """box-deploy: no path -> one file per name; the router token has its own file."""
+    (tmp_path / "token").write_text("shared-x\n")
+    router = tmp_path / "router_token"
+    router.write_text("router-y\n")
+    monkeypatch.setattr(config, "SECRETS_DIR", str(tmp_path))
+    monkeypatch.setattr(config, "SECRET_FILES", {"MINIPC_ROUTER_TOKEN": str(router)})
+    monkeypatch.setattr(config, "DEFAULT_VAULT_PATH", str(tmp_path / "vault-must-not-be-read.md"))
+    assert config.get_token() == "shared-x"
+    assert config.get_token(name="MINIPC_ROUTER_TOKEN") == "router-y"
+    assert config.get_token(name="ios_token") is None  # missing file fails closed
+    assert config.get_token(name="../token") is None  # a name never walks out of the dir
