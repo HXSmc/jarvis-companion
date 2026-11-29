@@ -46,6 +46,7 @@ from pydantic import BaseModel, Field
 
 from common import facts, hud, svgsafe
 from gateway import devices  # sshd: allowlisted ssh device actions (gaming mode)
+from gateway.central import may_send_to_claude  # box rule: non-Claude engine text never reaches Claude
 from gateway import repos as repo_rules  # jfollow11c: the same secret-name rule as the repo routes
 from mac.voice import (acks, agent, agent_policy, auto_policy, geo, gitdiff, ground, intents, lean,
                        intent_pick, local_llm, media_lookup, memory, models3d, nearby, note_find,
@@ -1295,6 +1296,11 @@ def _session_need(item: dict) -> dict | None:
             "options": options[:8]}
 
 
+def _private_need(need: dict | None) -> dict | None:
+    """A private row's need without its option words (they are the session's own text)."""
+    return None if need is None else {**need, "options": []}
+
+
 SESSIONS_SCAN_MAX = 2000  # rows read from one /central/sessions answer before sorting
 
 
@@ -1338,19 +1344,26 @@ def _fetch_sessions(url: str, token: str, cap: int | None = 20) -> tuple[list[di
             started = _voice_started_words.get(sid)
             if started and started[0] and _echoes_prompt(title, started[1]):
                 title = _cut40(started[0])  # the owner's own words, never the cut prompt
+            # Box rule (central.may_send_to_claude): a glm/inkling/unknown-engine or local_only row's
+            # words never reach this overlay's Claude tiers (rows feed the answer model, speech and
+            # _history). No engine = the router default, claude. The row keeps its fixed fields only.
+            private = not may_send_to_claude(item.get("engine") or "claude", item.get("local_only"))
+            if private:
+                engine = item.get("engine")
+                title = f"{engine if engine in ('glm', 'inkling') else 'private'} session"
             rows.append({"id": sid,
                          "device": str(item.get("device", ""))[:24],
                          "state": str(item.get("state", ""))[:24],
                          "phase": str(item.get("phase") or "")[:24],
                          "title": title,
-                         "doing": str(item.get("doing", ""))[:120],
+                         "doing": "" if private else str(item.get("doing", ""))[:120],
                          # jfollow11c C1: the gateway's summary of the session's log tail (untrusted)
                          "recap": [_mask_secrets(r)[:140] for r in (item.get("recap") or [])[:12]
                                    if isinstance(r, str) and r.strip()][:6]
-                         if isinstance(item.get("recap"), list) else [],
+                         if isinstance(item.get("recap"), list) and not private else [],
                          "health": str(item.get("health") or "")[:16],
                          "needs_owner": item.get("state") == "needs_input",
-                         "need": _session_need(item),
+                         "need": _private_need(_session_need(item)) if private else _session_need(item),
                          "updated": str(item.get("last_activity_at")
                                         or item.get("updated_at") or "")[:40]})
     return rows, 200

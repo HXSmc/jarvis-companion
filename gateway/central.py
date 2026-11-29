@@ -86,6 +86,9 @@ _SESSION_KEYS = (
     "purpose", "spawned_by", "parent_session_id", "lane", "lifecycle",
     "blocked_reason", "done_reason", "throwaway", "current_step_index",
     "last_failed_step", "engine",
+    # Router privacy flag: passed through so every consumer (the Mac overlay) can apply
+    # may_send_to_claude itself.
+    "local_only",
     # Watchdog + role fields (router session ce03d92a, NOT confirmed live as
     # of this pass — see .orchestrator/reports/watchdog-roles-app-side.md).
     # Listed here so they pass through the day the router starts sending
