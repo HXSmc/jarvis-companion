@@ -96,7 +96,11 @@
   /* Landscape = full screen on every target: chrome hidden, the frame (JPEG
      canvas or noVNC) fills the viewport. One corner button stays reachable:
      Mini PC = ⌨ (iOS keyboard), Mac/PC = the key + text bar as an overlay
-     (body.bar-open). Rotate back to portrait to switch target or close. */
+     (body.bar-open). Rotate back to portrait to switch target or close.
+     body.landscape comes from the DEVICE orientation (JS below), never from
+     (orientation: landscape): the iOS keyboard shrinks the web view until a
+     portrait viewport is wider than tall, which hid the bar under the focused
+     text field and closed the keyboard. */
   #kbd-fab {
     display: none; position: fixed; right: 12px; bottom: 12px; z-index: 10;
     width: 44px; height: 44px; border: 0; border-radius: 22px;
@@ -104,18 +108,16 @@
     touch-action: manipulation;
   }
   #kbd-fab.on { background: rgba(10,132,255,.85); }
-  @media (orientation: landscape) {
-    #seg, #vnc-hint, #bar { display: none; }
-    #wrap { inset: 0; }
-    #kbd-fab { display: block; }
-    body:not(.minipc).bar-open #bar {
-      display: flex;
-      padding-left: max(6px, env(safe-area-inset-left));
-      padding-right: max(6px, env(safe-area-inset-right));
-    }
-    body:not(.minipc).bar-open #wrap { inset: 0 0 96px 0; }
-    body:not(.minipc).bar-open #kbd-fab { bottom: 108px; }
+  body.landscape #seg, body.landscape #vnc-hint, body.landscape #bar { display: none; }
+  body.landscape #wrap { inset: 0; }
+  body.landscape #kbd-fab { display: block; }
+  body.landscape:not(.minipc).bar-open #bar {
+    display: flex;
+    padding-left: max(6px, env(safe-area-inset-left));
+    padding-right: max(6px, env(safe-area-inset-right));
   }
+  body.landscape:not(.minipc).bar-open #wrap { inset: 0 0 96px 0; }
+  body.landscape:not(.minipc).bar-open #kbd-fab { bottom: 108px; }
   /* off-screen, NOT display:none — iOS won't focus a hidden field */
   #kbd {
     position: absolute; left: -9999px; top: 0; width: 1px; height: 1px; opacity: 0;
@@ -946,11 +948,13 @@ function toggleKbd() {
   if (document.activeElement === kbdEl) kbdEl.blur(); else kbdEl.focus();
 }
 kbdBtn.addEventListener("click", toggleKbd);
-// Mini PC: ⌨ keyboard. Mac/PC: show/hide the key + text bar over the frame.
+// Mini PC: ⌨ keyboard. Mac/PC: show/hide the key + text bar over the frame
+// and raise the keyboard on its text field in the same tap.
 kbdFab.addEventListener("click", function () {
   if (target === "minipc") return toggleKbd(); // focus() stays inside the tap gesture, as iOS requires
   var open = document.body.classList.toggle("bar-open");
   kbdFab.classList.toggle("on", open);
+  if (open) textEl.focus(); else textEl.blur();
   fitView(); positionCursor(); // #wrap height changed
 });
 kbdEl.addEventListener("focus", function () {
@@ -1019,12 +1023,21 @@ function pollStatus() {
 
 // Landscape is full screen on every target (CSS above); tell the iOS app so it
 // hides the status bar + its Done bar too. Outside the app there is no handler.
-var landscapeMq = window.matchMedia("(orientation: landscape)");
-function syncFullscreen() {
-  var fs = landscapeMq.matches;
-  try { window.webkit.messageHandlers.screenFullscreen.postMessage(fs); } catch (e) {}
+// Device orientation, not viewport shape (see the CSS note on body.landscape).
+function isLandscape() {
+  if (screen.orientation && screen.orientation.type) return screen.orientation.type.indexOf("landscape") === 0;
+  if (typeof window.orientation === "number") return Math.abs(window.orientation) === 90; // older iOS
+  return screen.width > screen.height;
 }
-landscapeMq.addEventListener("change", syncFullscreen);
+function syncFullscreen() {
+  var fs = isLandscape();
+  document.body.classList.toggle("landscape", fs);
+  try { window.webkit.messageHandlers.screenFullscreen.postMessage(fs); } catch (e) {}
+  fitView(); positionCursor();
+}
+if (screen.orientation && screen.orientation.addEventListener)
+  screen.orientation.addEventListener("change", syncFullscreen);
+window.addEventListener("orientationchange", syncFullscreen);
 
 // show/hide the right surface for the current target: JPEG canvas for
 // mac/windows, the noVNC container for minipc. The cursor overlay div moves
