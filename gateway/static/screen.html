@@ -93,9 +93,10 @@
     position: fixed; top: 46px; left: 8px; right: 8px; z-index: 10;
     text-align: center; color: #aaa; font-size: 12px; pointer-events: none;
   }
-  /* Mini PC landscape = full screen: chrome hidden, #vnc fills the viewport
-     and noVNC re-fits the whole desktop to it. Only ⌨ stays reachable, as a
-     corner button. */
+  /* Landscape = full screen on every target: chrome hidden, the frame (JPEG
+     canvas or noVNC) fills the viewport. One corner button stays reachable:
+     Mini PC = ⌨ (iOS keyboard), Mac/PC = the key + text bar as an overlay
+     (body.bar-open). Rotate back to portrait to switch target or close. */
   #kbd-fab {
     display: none; position: fixed; right: 12px; bottom: 12px; z-index: 10;
     width: 44px; height: 44px; border: 0; border-radius: 22px;
@@ -104,9 +105,16 @@
   }
   #kbd-fab.on { background: rgba(10,132,255,.85); }
   @media (orientation: landscape) {
-    body.minipc #seg, body.minipc #vnc-hint, body.minipc #bar { display: none; }
-    body.minipc #wrap { inset: 0; }
-    body.minipc #kbd-fab { display: block; }
+    #seg, #vnc-hint, #bar { display: none; }
+    #wrap { inset: 0; }
+    #kbd-fab { display: block; }
+    body:not(.minipc).bar-open #bar {
+      display: flex;
+      padding-left: max(6px, env(safe-area-inset-left));
+      padding-right: max(6px, env(safe-area-inset-right));
+    }
+    body:not(.minipc).bar-open #wrap { inset: 0 0 96px 0; }
+    body:not(.minipc).bar-open #kbd-fab { bottom: 108px; }
   }
   /* off-screen, NOT display:none — iOS won't focus a hidden field */
   #kbd {
@@ -938,7 +946,13 @@ function toggleKbd() {
   if (document.activeElement === kbdEl) kbdEl.blur(); else kbdEl.focus();
 }
 kbdBtn.addEventListener("click", toggleKbd);
-kbdFab.addEventListener("click", toggleKbd); // focus() stays inside the tap gesture, as iOS requires
+// Mini PC: ⌨ keyboard. Mac/PC: show/hide the key + text bar over the frame.
+kbdFab.addEventListener("click", function () {
+  if (target === "minipc") return toggleKbd(); // focus() stays inside the tap gesture, as iOS requires
+  var open = document.body.classList.toggle("bar-open");
+  kbdFab.classList.toggle("on", open);
+  fitView(); positionCursor(); // #wrap height changed
+});
 kbdEl.addEventListener("focus", function () {
   kbdBtn.classList.add("on");
   kbdFab.classList.add("on");
@@ -1003,11 +1017,11 @@ function pollStatus() {
   });
 }
 
-// Mini PC landscape is full screen (CSS above); tell the iOS app so it hides
-// the status bar + its Done bar too. Outside the app there is no handler.
+// Landscape is full screen on every target (CSS above); tell the iOS app so it
+// hides the status bar + its Done bar too. Outside the app there is no handler.
 var landscapeMq = window.matchMedia("(orientation: landscape)");
 function syncFullscreen() {
-  var fs = target === "minipc" && landscapeMq.matches;
+  var fs = landscapeMq.matches;
   try { window.webkit.messageHandlers.screenFullscreen.postMessage(fs); } catch (e) {}
 }
 landscapeMq.addEventListener("change", syncFullscreen);
@@ -1017,8 +1031,11 @@ landscapeMq.addEventListener("change", syncFullscreen);
 // between them so cursor mode works over both.
 function showTargetUI() {
   var minipc = target === "minipc";
-  document.body.classList.toggle("minipc", minipc); // scopes the landscape full-screen CSS
+  document.body.classList.toggle("minipc", minipc); // picks the landscape corner button's job
   syncFullscreen();
+  kbdFab.setAttribute("aria-label", minipc ? "Toggle keyboard" : "Show controls");
+  kbdFab.classList.toggle("on", minipc ? document.activeElement === kbdEl
+    : document.body.classList.contains("bar-open"));
   cursorWrap.style.display = minipc ? "none" : "";
   vncEl.hidden = !minipc;
   hintEl.hidden = !minipc;
