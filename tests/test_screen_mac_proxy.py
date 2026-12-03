@@ -32,8 +32,11 @@ def _fake_mac(seen: list[tuple[str, str, str | None]]) -> FastAPI:
         return {"target": "mac", "online": True, "tcc_ok": True, "display_asleep": False}
 
     @mac.get("/screen/mac/frame")
-    async def frame(request: Request, w: int, q: int):
+    async def frame(request: Request, w: int, q: int, z: float = 1.0, x: float = 0.0, y: float = 0.0):
         record(request)
+        if z > 1:  # a zoom-aware Mac gateway labels the region it captured
+            return Response(content=FAKE_JPEG, media_type="image/jpeg",
+                            headers={"ETag": "zz", "X-Crop": f"{x:.6f},{y:.6f},{z:.6f}"})
         if request.headers.get("if-none-match") == "abc":
             return Response(status_code=304, headers={"ETag": "abc"})
         return Response(content=FAKE_JPEG, media_type="image/jpeg", headers={"ETag": "abc"})
@@ -293,3 +296,14 @@ def test_plain_http_mac_gateway_is_ignored(gateway_server, mac_proxy, monkeypatc
     insecure = [r for r in caplog.records if "MAC_GATEWAY_URL must be https" in r.getMessage()]
     assert len(insecure) == 1, caplog.records
     assert "mac.test" not in insecure[0].getMessage()
+
+
+def test_mac_proxy_forwards_zoom_and_its_crop_label(gateway_server, mac_proxy):
+    async def run():
+        async with gateway_server() as base:
+            async with httpx.AsyncClient(base_url=f"http://{base}", headers=IOS_AUTH_HEADER) as c:
+                frame = await c.get("/screen/mac/frame?w=800&q=70&z=2&x=0.9&y=0.25")
+                assert frame.status_code == 200
+                assert frame.headers["x-crop"] == "0.500000,0.250000,2.000000"  # clamped on the box first
+                assert frame.headers["etag"] == "zz"
+    asyncio.run(run())

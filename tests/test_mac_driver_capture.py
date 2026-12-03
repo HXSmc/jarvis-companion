@@ -63,3 +63,25 @@ def test_quality_goes_to_add_image_not_create(load, monkeypatch):
     mod.IIO.CGImageDestinationAddImage.assert_called_once_with(24, 13, 23)
     number = mod.CF.CFNumberCreate.call_args.args
     assert ctypes.cast(number[2], ctypes.POINTER(ctypes.c_double)).contents.value == 0.45
+
+
+def test_zoom_crop_captures_only_the_region_at_native_width(load):
+    """crop = (x, y, w, h) normalized -> CGDisplayCreateImageForRect in display
+    points; the output never upscales past the region's own pixels; the crop
+    is part of the cache key."""
+    mod, _mac = load()
+    pixels, encodes = capture_world(mod)
+    mod.CG.CGDisplayCreateImageForRect.return_value = 11
+    mod.CG.CGImageGetWidth.return_value, mod.CG.CGImageGetHeight.return_value = W, H  # region = the pixel buffer
+    mod._main_bounds = lambda: mod.CGRect(mod.CGPoint(0, 0), mod.CGPoint(1000, 500))
+    crop = (0.5, 0.25, 0.25, 0.25)
+    mod.capture_jpeg(100, 70, crop)
+    display, rect = mod.CG.CGDisplayCreateImageForRect.call_args.args
+    assert (rect.origin.x, rect.origin.y, rect.size.x, rect.size.y) == (500, 125, 250, 125)
+    ctx_args = mod.CG.CGBitmapContextCreate.call_args.args
+    assert (ctx_args[1], ctx_args[2]) == (W, H)  # min(w=100, the region's own width)
+    mod.CG.CGContextSetInterpolationQuality.assert_called_with(12, mod.kCGInterpolationHigh)
+    mod.capture_jpeg(100, 70, crop)
+    assert encodes == [70]  # unchanged region: cached
+    mod.capture_jpeg(100, 70, (0, 0, 0.25, 0.25))
+    assert encodes == [70, 70]  # another region: re-encoded

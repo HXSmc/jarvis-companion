@@ -81,6 +81,43 @@ function focalScroll(scroll, edge, f, s, c) {
   return scroll + edge + f * s - c;
 }
 
+// Mac/PC pinch zoom. A view is {z, x, y}: the visible box shows screen
+// region x..x+1/z, y..y+1/z (normalized). The gateway is asked for exactly
+// that region, so zooming in gets sharper instead of blurrier.
+var VIEW_ZOOM_MAX = 6;
+
+function clampView(v) {
+  var z = Math.min(Math.max(v.z, 1), VIEW_ZOOM_MAX);
+  if (z < 1.05) return { z: 1, x: 0, y: 0 }; // snap: pinching back out ends the zoom
+  var side = 1 / z;
+  return { z: z, x: Math.min(Math.max(v.x, 0), 1 - side), y: Math.min(Math.max(v.y, 0), 1 - side) };
+}
+
+// Screen point (normalized) under view-box point (nx, ny) (0..1 across the box).
+function viewToScreen(v, nx, ny) {
+  return { x: v.x + nx / v.z, y: v.y + ny / v.z };
+}
+
+// The screen point under the pinch's start centroid c0 (box space, view v0)
+// stays under the live centroid c1 at finger-spread ratio `ratio`.
+function pinchView(v0, c0, c1, ratio) {
+  var f = viewToScreen(v0, c0.x, c0.y);
+  var z = Math.min(Math.max(v0.z * ratio, 1), VIEW_ZOOM_MAX);
+  return clampView({ z: z, x: f.x - c1.x / z, y: f.y - c1.y / z });
+}
+
+// One-finger pan by a box-space finger delta: the content follows the finger.
+function panView(v, dx, dy) {
+  return clampView({ z: v.z, x: v.x - dx / v.z, y: v.y - dy / v.z });
+}
+
+// CSS transform (origin 0 0) that shows a frame drawn for view `shown` as
+// view `v` in a W x H box: instant pinch/pan feedback until the new crop lands.
+function viewTransform(shown, v, W, H) {
+  var s = v.z / shown.z;
+  return "translate(" + (shown.x - v.x) * v.z * W + "px," + (shown.y - v.y) * v.z * H + "px) scale(" + s + ")";
+}
+
 if (typeof module !== "undefined")
   module.exports = {
     initialCursor: initialCursor, nextCursor: nextCursor,
@@ -88,6 +125,8 @@ if (typeof module !== "undefined")
     classifyGesture: classifyGesture, clickPayload: clickPayload,
     sleepTap: sleepTap, sleepLabel: sleepLabel,
     pinchScale: pinchScale, focalScroll: focalScroll, ZOOM_MAX: ZOOM_MAX, ZOOM_MIN_CAP: ZOOM_MIN_CAP,
+    clampView: clampView, viewToScreen: viewToScreen, pinchView: pinchView, panView: panView,
+    viewTransform: viewTransform, VIEW_ZOOM_MAX: VIEW_ZOOM_MAX,
     GAIN: GAIN, TAP_MS: TAP_MS, TAP_DIST_CSS: TAP_DIST_CSS,
     LONGPRESS_MS: LONGPRESS_MS, SLEEP_CONFIRM_MS: SLEEP_CONFIRM_MS
   };

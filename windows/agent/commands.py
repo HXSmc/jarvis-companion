@@ -295,16 +295,33 @@ def _clamp(value, lo, hi, default) -> int:
 def _screen_frame(args) -> dict:
     # Lazy import: Pillow is a win32-only dependency, the module must import
     # on the Mac dev box where windows tests run.
-    from PIL import ImageGrab
+    from PIL import Image, ImageGrab
 
     args = args if isinstance(args, dict) else {}
     w = _clamp(args.get("w"), SCREEN_W_MIN, SCREEN_W_MAX, SCREEN_W_DEFAULT)
     q = _clamp(args.get("q"), SCREEN_Q_MIN, SCREEN_Q_MAX, SCREEN_Q_DEFAULT)
     img = ImageGrab.grab()
-    img.thumbnail((w, 10**9))  # width-bounded, aspect kept, never upscales
+    crop = _crop_box(args.get("crop"), img.width, img.height)
+    if crop:
+        img = img.crop(crop)  # pinch zoom: only the zoomed region, at real pixels
+    img.thumbnail((w, 10**9), Image.LANCZOS)  # width-bounded, aspect kept, never upscales
     buf = io.BytesIO()
-    img.save(buf, "JPEG", quality=q)
-    return {"jpeg": base64.b64encode(buf.getvalue()).decode(), "w": img.width, "h": img.height}
+    img.save(buf, "JPEG", quality=q, subsampling=0)  # 4:4:4 keeps coloured text sharp
+    reply = {"jpeg": base64.b64encode(buf.getvalue()).decode(), "w": img.width, "h": img.height}
+    if crop:
+        reply["crop"] = list(crop)  # tells the gateway the crop was honoured
+    return reply
+
+
+def _crop_box(crop, width: int, height: int):
+    """Normalized [x, y, w, h] -> a pixel box inside the screen, or None if malformed."""
+    try:
+        x, y, cw, ch = (float(v) for v in crop)
+    except (TypeError, ValueError):
+        return None
+    if not (0 < cw <= 1 and 0 < ch <= 1 and 0 <= x <= 1 - cw and 0 <= y <= 1 - ch):
+        return None
+    return (round(x * width), round(y * height), round((x + cw) * width), round((y + ch) * height))
 
 
 def _mouse(flags, dx=0, dy=0, data=0) -> INPUT:

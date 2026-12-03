@@ -64,7 +64,10 @@
      max constraints keep the wrapper exactly the canvas's rendered size
      (ratio is re-synced from the frame in JS). */
   #cwrap { position: relative; max-width: 100%; max-height: 100%; aspect-ratio: 4 / 3; }
-  #cwrap canvas { display: block; width: 100%; height: 100%; }
+  /* overflow: the canvas is CSS-transformed during pinch/pan until the new crop lands;
+     touch-action none: a pinch is our zoom (sharp crop), not iOS page zoom (blurry) */
+  #cwrap { overflow: hidden; }
+  #cwrap canvas { display: block; width: 100%; height: 100%; transform-origin: 0 0; touch-action: none; }
   #cwrap.cur, #cwrap.cur canvas { touch-action: none; }
   #cursor {
     display: none; position: absolute; left: 0; top: 0;
@@ -186,6 +189,8 @@ var pcSleeping = false;   // true from sleep-tap fire until the status poll sees
 var lastInput = 0;        // ms timestamp of last input POST -> fps boost
 var state = { mac: null, windows: null };
 var mods = [];            // sticky modifiers, consumed by the next key event
+var view = { z: 1, x: 0, y: 0 };  // pinch zoom the user wants (cursor.js clampView)
+var shown = { z: 1, x: 0, y: 0 }; // region the canvas pixels actually hold
 
 // Pause between pulls: back-to-back while the user is driving (the server's
 // capture + round trip already paces it), short when idle so changes the user
@@ -195,9 +200,23 @@ function frameDelay() {
   return Date.now() - lastInput < 3000 ? 0 : 300;
 }
 
+// Pointer -> box space (0..1 across the visible box; the canvas itself may be
+// transformed mid-pinch). toScreen maps box space onto the remote screen.
 function norm(e) {
-  var r = canvas.getBoundingClientRect();
-  return { x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height };
+  var r = cursorWrap.getBoundingClientRect();
+  return { x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height, cx: e.clientX, cy: e.clientY };
+}
+function toScreen(p) { return viewToScreen(view, p.x, p.y); }
+
+function applyView() {
+  canvas.style.transform = view.z === shown.z && view.x === shown.x && view.y === shown.y
+    ? "" : viewTransform(shown, view, cursorWrap.clientWidth, cursorWrap.clientHeight);
+}
+function setView(v) {
+  if (v.z === view.z && v.x === view.x && v.y === view.y) return;
+  view = v;
+  applyView();
+  kickFrame(); // fetch the new region now
 }
 
 // --- banners ---------------------------------------------------------------
@@ -218,18 +237,25 @@ function expired() { showBanner(BANNER_EXPIRED, true); }
 // --- frame loop ------------------------------------------------------------
 function pullFrame() {
   if (target === "windows" && pcSleeping) return Promise.resolve(); // don't wake it back up
-  // The canvas has no zoom: past 2x the extra pixels are not visible, only slower.
-  var dpr = Math.min(window.devicePixelRatio || 1, 2);
+  // Full device pixels (iPhone = 3x): at 2x the Mac's text was a smear.
+  var dpr = Math.min(window.devicePixelRatio || 1, 3);
   // Size from the space the frame can fill, not the canvas: the canvas starts
   // at 320 px, so on a big window its own width never let the frame grow.
   var w = Math.min(1600, Math.max(320, Math.round(fitView() * dpr)));
   var headers = {};
   if (etag) headers["If-None-Match"] = etag;
-  return fetch("/screen/" + target + "/frame?w=" + w + "&q=55", { headers: headers, cache: "no-store" })
+  // q70: text edges stay clean (q55 rang around every glyph), ~35% more bytes
+  var url = "/screen/" + target + "/frame?w=" + w + "&q=70";
+  if (view.z > 1) url += "&z=" + view.z.toFixed(4) + "&x=" + view.x.toFixed(5) + "&y=" + view.y.toFixed(5);
+  return fetch(url, { headers: headers, cache: "no-store" })
     .then(function (res) {
       if (res.status === 401) return expired();
       if (res.status === 304 || !res.ok) return; // 304: reuse last blob
       var et = res.headers.get("ETag");
+      // X-Crop "x,y,z" = the region this frame holds; absent = whole screen
+      // (an older Mac gateway or PC agent that ignores the zoom).
+      var xc = (res.headers.get("X-Crop") || "").split(",").map(Number);
+      var region = xc.length === 3 && xc[2] > 1 ? { x: xc[0], y: xc[1], z: xc[2] } : { z: 1, x: 0, y: 0 };
       return res.blob().then(function (blob) {
         if (et) etag = et;
         // Draw without holding up the loop: the next pull starts while this
@@ -243,6 +269,8 @@ function pullFrame() {
           if (dimsChanged) { canvas.width = iw; canvas.height = ih; }
           ctx.drawImage(img, 0, 0);
           closeFrame(img);
+          shown = region;
+          applyView();
           if (dimsChanged) syncCursorToFrame();
         }).catch(function () {});
       });
@@ -385,7 +413,7 @@ textEl.addEventListener("keydown", function (e) {
 // --- gestures on the canvas --------------------------------------------------
 var ptrs = new Map();      // pointerId -> {x, y} normalized
 var gesture = null;        // active single-pointer drag/tap candidate
-var lastTap = { t: 0, timer: null };
+var lastTap = { t: 0 };
 var pinchPrev = null;      // two-finger centroid for scroll
 var hoverAt = 0;
 // ponytail: tap waits 300 ms so a second tap upgrades to dblclick in the same
@@ -397,6 +425,12 @@ function endGesture() {
   gesture = null;
 }
 
+// Two fingers: pinch = zoom (sharp crop of that region), same-spread move =
+// scroll the remote. The first 8% spread change or 1% centroid move decides.
+var twoFinger = null;      // {d0, c0, v0, mode: null|"zoom"|"scroll"}
+
+function spread(a, b) { return Math.hypot(a.cx - b.cx, a.cy - b.cy); }
+
 canvas.addEventListener("pointerdown", function (e) {
   if (cursorMode) return cursorDown(e);
   e.preventDefault();
@@ -404,13 +438,15 @@ canvas.addEventListener("pointerdown", function (e) {
   var p = norm(e);
   ptrs.set(e.pointerId, p);
   pinchPrev = null;
+  twoFinger = null;
   if (ptrs.size === 1) {
     endGesture();
-    gesture = { x0: p.x, y0: p.y, moved: false, long: false };
+    var sp = toScreen(p);
+    gesture = { x0: p.x, y0: p.y, sx: sp.x, sy: sp.y, last: p, moved: false, long: false, pan: false };
     gesture.timer = setTimeout(function () {
       if (gesture && !gesture.moved) {
         gesture.long = true;
-        sendEvents([{ type: "right", x: gesture.x0, y: gesture.y0 }]);
+        sendEvents([{ type: "right", x: gesture.sx, y: gesture.sy }]);
       }
     }, LONGPRESS_MS);
   }
@@ -425,21 +461,39 @@ canvas.addEventListener("pointermove", function (e) {
     var ids = Array.from(ptrs.keys());
     var a = ptrs.get(ids[0]), b = ptrs.get(ids[1]);
     var c = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
-    if (pinchPrev) {
-      var dy = c.y - pinchPrev.y;
-      if (Math.abs(dy) > 0.01) sendEvents([{ type: "scroll", x: c.x, y: c.y, dy: dy }]);
-    }
-    pinchPrev = c;
+    var d = spread(a, b);
     endGesture();
+    if (!twoFinger) twoFinger = { d0: d, c0: c, v0: view, mode: null };
+    if (!twoFinger.mode) {
+      if (twoFinger.d0 > 0 && Math.abs(d / twoFinger.d0 - 1) > 0.08) twoFinger.mode = "zoom";
+      else if (Math.hypot(c.x - twoFinger.c0.x, c.y - twoFinger.c0.y) > 0.01) twoFinger.mode = "scroll";
+    }
+    if (twoFinger.mode === "zoom") {
+      setView(pinchView(twoFinger.v0, twoFinger.c0, c, d / twoFinger.d0));
+    } else if (twoFinger.mode === "scroll") {
+      if (pinchPrev) {
+        var dy = c.y - pinchPrev.y;
+        var sc = toScreen(c);
+        if (Math.abs(dy) > 0.01) sendEvents([{ type: "scroll", x: sc.x, y: sc.y, dy: dy }]);
+      }
+      pinchPrev = c;
+    }
     return;
   }
   if (gesture) {
     if (Math.abs(p.x - gesture.x0) > MOVE_THRESH || Math.abs(p.y - gesture.y0) > MOVE_THRESH)
       gesture.moved = true;
+    // Zoomed in: one finger pans the view (like a photo), not a remote drag.
+    if (gesture.moved && view.z > 1) {
+      gesture.pan = true;
+      setView(panView(view, p.x - gesture.last.x, p.y - gesture.last.y));
+    }
+    gesture.last = p;
   } else if (e.pointerType === "mouse" && Date.now() - hoverAt > 150) {
     // hover move, mouse only, throttled to the rate-limit budget
     hoverAt = Date.now();
-    sendEvents([{ type: "move", x: p.x, y: p.y }]);
+    var hp = toScreen(p);
+    sendEvents([{ type: "move", x: hp.x, y: hp.y }]);
   }
 });
 
@@ -450,29 +504,24 @@ canvas.addEventListener("pointerup", function (e) {
   if (!gesture) return;
   var g = gesture;
   endGesture();
-  if (g.long || ptrs.size > 0) return;
+  if (g.long || g.pan || ptrs.size > 0) return;
   if (g.moved) {
-    sendEvents([{ type: "drag", x: g.x0, y: g.y0, dx: g.x - g.x0, dy: g.y - g.y0 }]);
+    var end = toScreen(g.last);
+    sendEvents([{ type: "drag", x: g.sx, y: g.sy, dx: end.x - g.sx, dy: end.y - g.sy }]);
     return;
   }
+  // The tap goes out now (no 300 ms wait for a possible second tap). A quick
+  // second tap completes the double click: the Mac needs an explicit
+  // click-count-2 click; Windows counts two plain clicks itself.
   var now = Date.now();
-  if (now - lastTap.t < TAP_MS) {
-    if (lastTap.timer) clearTimeout(lastTap.timer);
-    lastTap = { t: 0, timer: null };
-    sendEvents([{ type: "dblclick", x: g.x0, y: g.y0 }]);
-  } else {
-    var x0 = g.x0, y0 = g.y0;
-    lastTap = {
-      t: now, timer: setTimeout(function () {
-        sendEvents([{ type: "tap", x: x0, y: y0 }]);
-      }, TAP_MS)
-    };
-  }
+  var second = now - lastTap.t < TAP_MS;
+  lastTap = { t: second ? 0 : now };
+  sendEvents([{ type: second && target === "mac" ? "dblclick" : "tap", x: g.sx, y: g.sy }]);
 });
 
 canvas.addEventListener("pointercancel", function (e) {
   if (cursorMode) return cursorCancel(e);
-  ptrs.clear(); pinchPrev = null; endGesture();
+  ptrs.clear(); pinchPrev = null; twoFinger = null; endGesture();
 });
 canvas.addEventListener("contextmenu", function (e) { e.preventDefault(); });
 
@@ -480,8 +529,11 @@ canvas.addEventListener("wheel", function (e) {
   e.preventDefault();
   if (cursorMode) return; // no scroll in cursor mode — toggle OFF to scroll
   var p = norm(e);
+  // trackpad pinch / ctrl+wheel in a desktop browser = zoom, like a phone pinch
+  if (e.ctrlKey) return setView(pinchView(view, p, p, Math.exp(-e.deltaY / 100)));
+  var sp = toScreen(p);
   var dy = Math.max(-1, Math.min(1, e.deltaY / 400));
-  sendEvents([{ type: "scroll", x: p.x, y: p.y, dy: dy }]);
+  sendEvents([{ type: "scroll", x: sp.x, y: sp.y, dy: dy }]);
 }, { passive: false });
 
 // --- cursor mode (Cursor toggle in #bar) -------------------------------------
@@ -558,7 +610,7 @@ function fitView() {
   cursorWrap.style.height = Math.floor(w / ratio) + "px";
   return w;
 }
-window.addEventListener("resize", function () { fitView(); positionCursor(); });
+window.addEventListener("resize", function () { fitView(); applyView(); positionCursor(); });
 
 function syncCursorToFrame() {
   var d = frameSize();
@@ -590,7 +642,7 @@ function applyCursorMode(on) {
   cursorBtn.setAttribute("aria-pressed", on ? "true" : "false");
   cancelCursorGesture();
   ptrs.clear(); pinchPrev = null; endGesture(); // no stale direct-mode state across a mid-gesture toggle
-  if (on) { vncZoomReset(); positionCursor(); } // cursor overlay math assumes the fit scale
+  if (on) { vncZoomReset(); setView({ z: 1, x: 0, y: 0 }); positionCursor(); } // cursor overlay math assumes the fit scale
 }
 
 function setCursorMode(on) {
@@ -1069,6 +1121,7 @@ function setTarget(t) {
   }
   target = t;
   etag = null; // frames are per-target; force a full 200 pull
+  view = { z: 1, x: 0, y: 0 }; // zoom is per-target too
   showTargetUI();
   applyCursorMode(cursorMode); // retarget the overlay class
   renderSeg();
