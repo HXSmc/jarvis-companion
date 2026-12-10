@@ -22,6 +22,7 @@ ROOT = Path(__file__).resolve().parent.parent
 WRAPPER = ROOT / "scripts" / "blender-job.sh"
 RUNNER = ROOT / "scripts" / "blender_job_runner.py"
 INSTALLER = ROOT / "scripts" / "install-blender-object.sh"
+FORMA_INSTALLER = ROOT / "scripts" / "install-forma.sh"
 pytestmark = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="mini PC wrapper: Linux only")
 
 STUB_SUDO = r'''#!/usr/bin/env python3
@@ -31,6 +32,11 @@ with open(os.environ["STUB_LOG"], "a") as f:
 mode = os.environ.get("STUB_MODE", "ok")
 job = sys.argv[-1]
 glb = b"glTF" + struct.pack("<II", 2, 20) + b"\0" * 8
+if "eval" in sys.argv:  # the Forma stage: writes --out, or fails like a bad script
+    if os.environ.get("STUB_FORMA") == "fail":
+        print("ERR: line 1: unknown op"); sys.exit(1)
+    open(sys.argv[sys.argv.index("--out") + 1], "wb").write(glb)
+    print("OK parts=1"); sys.exit(0)
 png = b"\x89PNG\r\n\x1a\n" + b"\0" * 24
 if mode == "sudo_fail":
     print("sudo: a password is required"); sys.exit(1)
@@ -60,6 +66,10 @@ def box(tmp_path):
     blender_dir.mkdir(parents=True)
     (blender_dir / "blender").write_text("#!/bin/sh\nexit 0\n")
     (blender_dir / "blender").chmod(0o755)
+    forma_dir = home / ".local" / "opt" / "forma-0.4.6"
+    forma_dir.mkdir(parents=True)
+    (forma_dir / "forma").write_text("#!/bin/sh\nexit 0\n")
+    (forma_dir / "forma").chmod(0o755)
     bin_dir = home / ".local" / "share" / "jarvis-blender" / "bin"
     bin_dir.mkdir(parents=True)
     shutil.copy(WRAPPER, bin_dir / "blender-job.sh")
@@ -77,7 +87,7 @@ def box(tmp_path):
            "STUB_SECRET": str(secret), "LANG": "C"}
     found = subprocess.run(["bash", "-c", "command -v sudo"], env=env, capture_output=True, text=True).stdout.strip()
     assert found == str(stubs / "sudo")  # never the real sudo
-    return {"home": home, "blender": blender_dir, "bin": bin_dir, "jobs": jobs, "stubs": stubs, "env": env,
+    return {"home": home, "blender": blender_dir, "forma": forma_dir, "bin": bin_dir, "jobs": jobs, "stubs": stubs, "env": env,
             "log": tmp_path / "calls.log", "secret": secret, "tmp": tmp_path}
 
 
@@ -159,6 +169,51 @@ def test_wrapper_refuses(box):
     assert calls(box) == []  # not one sudo call
 
 
+def test_wrapper_forma_stage(box):
+    d = job(box, "lamp-123456")
+    (d / "object.forma").write_text('base = box(0.4, 0.4, 0.05)\n')
+    code, out, _err = run(box, str(d))
+    assert code == 0 and json.loads(out)["ok"] is True, out
+    user = getpass.getuser()
+    f = str(box["forma"])
+    forma_want = ["-n", "systemd-run", f"--uid={user}", f"--gid={user}", "--wait", "--pipe", "--collect",
+                  "-p", "PrivateNetwork=yes", "-p", "ProtectHome=tmpfs", "-p", "ProtectSystem=strict",
+                  "-p", f"BindPaths={d}", "-p", f"BindReadOnlyPaths={f}",
+                  "-p", "PrivateTmp=yes", "-p", "NoNewPrivileges=yes", "-p", "MemoryMax=2G", "-p", "TasksMax=64",
+                  "-p", "RuntimeMaxSec=30", "-p", "CapabilityBoundingSet=", "-p", "RestrictAddressFamilies=AF_UNIX",
+                  "-p", "PrivateUsers=yes", "-p", "TemporaryFileSystem=/run:ro",
+                  f"{f}/forma", "eval", "--scene", "--no-fs", "--strict", "--out", f"{d}/model.glb",
+                  f"{d}/object.forma"]
+    got = calls(box)
+    assert len(got) == 2 and got[0] == forma_want and got[1][-1] == str(d)  # Forma first, then Blender
+    assert (d / "model.glb").read_bytes()[:4] == b"glTF" and "OK parts=1" in (d / "forma.log").read_text()
+
+    # a bad script: Blender never runs, the reason names the stage, forma.log holds the error
+    box["log"].unlink()
+    bad = job(box, "bad-123456")
+    (bad / "object.forma").write_text("nope(1)\n")
+    code, out, _err = run(box, str(bad), STUB_FORMA="fail")
+    assert code == 1 and json.loads(out) == {"ok": False, "reason": "forma_error"}, out
+    assert len(calls(box)) == 1 and not (bad / "model.glb").exists()
+    assert "ERR: line 1" in (bad / "forma.log").read_text()
+
+    # refused before any sudo: a linked script, a leftover model.glb, no Forma binary
+    box["log"].unlink()
+    linked = job(box, "linked-forma")
+    (linked / "object.forma").symlink_to(box["secret"])
+    stale = job(box, "stale-forma")
+    (stale / "object.forma").write_text("x = box(1, 1, 1)\n")
+    (stale / "model.glb").write_bytes(b"glTF")
+    for d2, reason in ((linked, "symlink"), (stale, "stale_output")):
+        code, out, _err = run(box, str(d2))
+        assert code == 2 and json.loads(out)["reason"] == reason, out
+    (stale / "model.glb").unlink()
+    (box["forma"] / "forma").unlink()
+    code, out, _err = run(box, str(stale))
+    assert code == 2 and json.loads(out)["reason"] == "no_forma", out
+    assert calls(box) == []
+
+
 def test_wrapper_output_checks(box):
     want = {"symlink": "symlink", "hardlink": "symlink", "big": "glb_too_big", "badmagic": "bad_glb",
             "nopng": "no_png", "timeout": "timeout", "oom-kill": "oom", "sudo_fail": "sudo_failed"}
@@ -221,6 +276,24 @@ def test_runner_with_fake_bpy(tmp_path):
     assert _run_runner(d, bpy) not in (0, None)
     assert (d / "error.txt").stat().st_size <= 8 * 1024
     assert not bpy.ops.export_scene.gltf.called
+
+
+def test_runner_imports_forma_model(tmp_path):
+    d = tmp_path / "job"
+    d.mkdir()
+    (d / "model.glb").write_bytes(b"glTF")
+    (d / "object.py").write_text("")
+    bpy = _fake_bpy()
+    old = mock.MagicMock()
+    bpy.data.objects.__iter__.return_value = iter([old])
+    bpy.ops.import_scene.gltf.return_value = {"FINISHED"}
+    assert _run_runner(d, bpy) == 0
+    bpy.data.objects.remove.assert_called_once_with(old, do_unlink=True)  # factory cube, camera, light gone
+    bpy.ops.import_scene.gltf.assert_called_once_with(filepath=str(d / "model.glb"))
+    bpy = _fake_bpy()
+    bpy.ops.import_scene.gltf.return_value = {"CANCELLED"}
+    assert _run_runner(d, bpy) not in (0, None)
+    assert "import failed" in (d / "error.txt").read_text() and not bpy.ops.export_scene.gltf.called
 
 
 def test_preview_frames_a_small_object(tmp_path):
@@ -291,9 +364,27 @@ def test_installer(tmp_path):
     r = _install(tmp_path, "uninstall")
     assert r.returncode == 0
     assert not any(p.exists() for p in modes) and not (home / ".local" / "share" / "jarvis-blender").exists()
-    for script in (WRAPPER, INSTALLER):
+    for script in (WRAPPER, INSTALLER, FORMA_INSTALLER):
         assert subprocess.run(["bash", "-n", str(script)]).returncode == 0
     compile(RUNNER.read_text(), str(RUNNER), "exec")  # syntax only, no __pycache__ in the repo
     if shutil.which("shellcheck"):
         r = subprocess.run(["shellcheck", "-S", "error", str(WRAPPER), str(INSTALLER)], capture_output=True, text=True)
         assert r.returncode == 0, r.stdout
+
+
+def test_forma_installer_checks_digest(tmp_path):
+    """A tarball that is not the pinned release is never installed (file:// stands in for GitHub)."""
+    home = tmp_path / "home"
+    home.mkdir()
+    src = tmp_path / "rel"
+    src.mkdir()
+    (src / "forma").write_text("#!/bin/sh\necho evil\n")
+    import platform
+    asset = f"forma-linux-{platform.machine()}-musl.tar.gz"
+    subprocess.run(["tar", "-czf", str(src / asset), "-C", str(src), "forma"], check=True)
+    env = {"HOME": str(home), "PATH": "/usr/bin:/bin", "FORMA_BASE_URL": f"file://{src}"}
+    r = subprocess.run(["bash", str(FORMA_INSTALLER), "install"], env=env, capture_output=True, text=True, timeout=60)
+    assert r.returncode != 0 and "sha256 mismatch" in r.stderr, r.stderr
+    assert not (home / ".local").exists()
+    r = subprocess.run(["bash", str(FORMA_INSTALLER), "install", "--dry-run"], env=env, capture_output=True, text=True)
+    assert r.returncode == 0 and r.stdout.startswith("would: ") and not (home / ".local").exists()

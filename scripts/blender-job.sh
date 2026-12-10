@@ -14,6 +14,11 @@
 # mp4out dir in place of the Blender and runner binds, 60 s) runs the fixed /usr/bin/ffmpeg on them
 # into object.mp4. The outputs are checked again after it. Frames never outlive the run, and an mp4 failure
 # never fails the job.
+# Modeling stage (optional, runs first): when the job dir holds object.forma (<= 256 KB), the pinned Forma
+# binary ($JARVIS_FORMA_DIR, default $HOME/.local/opt/forma-0.4.6) turns it into model.glb in its own
+# sandbox unit (the same props, the job dir read-write and the Forma dir read-only, 2 GB, 30 s;
+# --no-fs: the script can load no file). Its output goes to forma.log. The runner imports model.glb
+# before object.py, so Blender only adds materials polish, rig, motion and VFX on top.
 # Prints one JSON line: {"ok":true,"glb_bytes":N,"png_bytes":N,"ms":N} (exit 0), with "mp4_bytes":N
 # or "mp4":"<reason>" (bad_frames|no_ffmpeg|ffmpeg_failed|timeout|mp4_too_big|bad_mp4) appended when
 # frames existed, or {"ok":false,"reason":"<code>"} (exit 2 = refused before Blender ran, 1 = failed).
@@ -37,6 +42,7 @@ case "$JR" in "$HOME_REAL"/?*) ;; *) refuse jobs_root ;; esac
 case "$BD/" in "$JR"/*) refuse nested_dirs ;; esac
 case "$JR/" in "$BD"/*) refuse nested_dirs ;; esac
 [ -f "$BD/blender" ] && [ ! -L "$BD/blender" ] && [ -x "$BD/blender" ] || refuse no_blender
+FORMA_DIR=${JARVIS_FORMA_DIR:-$HOME/.local/opt/forma-0.4.6}
 
 BASE=${JOB##*/}
 [[ "$BASE" =~ ^[a-z0-9][a-z0-9-]{0,47}$ ]] || refuse bad_jobdir
@@ -49,9 +55,21 @@ SCRIPT="$JOB/object.py"
 [ ! -L "$SCRIPT" ] || refuse symlink
 [ -f "$SCRIPT" ] || refuse no_script
 [ "$(stat -c %s -- "$SCRIPT")" -le 262144 ] || refuse script_too_big
-for f in object.glb preview.png object.mp4 frames mp4out; do
+for f in object.glb preview.png object.mp4 frames mp4out model.glb; do
   { [ -e "$JOB/$f" ] || [ -L "$JOB/$f" ]; } && refuse stale_output
 done
+FSRC="$JOB/object.forma"
+FD=""
+if [ -e "$FSRC" ] || [ -L "$FSRC" ]; then
+  [ ! -L "$FSRC" ] || refuse symlink
+  [ -f "$FSRC" ] || refuse no_script
+  [ "$(stat -c %s -- "$FSRC")" -le 262144 ] || refuse script_too_big
+  FD=$(realpath -e -- "$FORMA_DIR" 2>/dev/null) || refuse forma_dir
+  case "$FD" in "$HOME_REAL"/?*) ;; *) refuse forma_dir ;; esac
+  case "$FD/" in "$JR"/*) refuse nested_dirs ;; esac
+  case "$JR/" in "$FD"/*) refuse nested_dirs ;; esac
+  [ -f "$FD/forma" ] && [ ! -L "$FD/forma" ] && [ -x "$FD/forma" ] || refuse no_forma
+fi
 
 # Scratch the job and the encoder leave: gone on every exit from here on (neither exists yet: the stale
 # check above), so a kill mid-run or any failure never leaves them for the retry to trip on. A link or a
@@ -68,8 +86,42 @@ drop_dir() {
 drop_frames() { drop_dir "$JOB/frames"; drop_dir "$JOB/mp4out"; }
 trap drop_frames EXIT
 
+# Outputs: real files of ours with one link each, under the caps, with the right magic bytes.
+check() {  # check <file> <missing-reason> <cap> <too-big-reason>
+  local f=$1
+  [ ! -L "$f" ] || failed symlink
+  [ -f "$f" ] || failed "$2"
+  [ "$(stat -c %h -- "$f")" = "1" ] || failed symlink
+  [ "$(stat -c %u -- "$f")" = "$(id -u)" ] || failed not_owner
+  [ "$(stat -c %s -- "$f")" -le "$3" ] || failed "$4"
+}
+
 USER_NAME=$(id -un)
 START=$(date +%s%3N)
+if [ -n "$FD" ]; then
+  FOUT=$(sudo -n systemd-run --uid="$USER_NAME" --gid="$USER_NAME" --wait --pipe --collect \
+    -p PrivateNetwork=yes -p ProtectHome=tmpfs -p ProtectSystem=strict \
+    -p BindPaths="$JOB" -p BindReadOnlyPaths="$FD" \
+    -p PrivateTmp=yes -p NoNewPrivileges=yes -p MemoryMax=2G -p TasksMax=64 -p RuntimeMaxSec=30 \
+    -p CapabilityBoundingSet= -p RestrictAddressFamilies=AF_UNIX \
+    -p PrivateUsers=yes -p TemporaryFileSystem=/run:ro \
+    "$FD/forma" eval --scene --no-fs --strict --out "$JOB/model.glb" "$FSRC" \
+    </dev/null 2>&1)
+  FRC=$?
+  rm -f -- "$JOB/forma.log"  # never write through a link the job left
+  ( set -C; printf '%s\n' "$FOUT" | tail -c 65536 > "$JOB/forma.log" ) 2>/dev/null
+  if [ "$FRC" -ne 0 ]; then
+    rm -f -- "$JOB/model.glb"
+    case "$FOUT" in
+      sudo:*|*$'\n'sudo:*) failed sudo_failed ;;
+      *"Finished with result: timeout"*) failed forma_timeout ;;
+      *"Finished with result: oom-kill"*) failed forma_oom ;;
+      *) failed forma_error ;;
+    esac
+  fi
+  check "$JOB/model.glb" no_model_glb 52428800 glb_too_big
+  [ "$(head -c 4 -- "$JOB/model.glb")" = "glTF" ] || failed bad_glb
+fi
 OUT=$(sudo -n systemd-run --uid="$USER_NAME" --gid="$USER_NAME" --wait --pipe --collect \
   -p PrivateNetwork=yes -p ProtectHome=tmpfs -p ProtectSystem=strict \
   -p BindPaths="$JOB" -p BindReadOnlyPaths="$BD" -p BindReadOnlyPaths="$RUNNER_DIR" \
@@ -95,15 +147,6 @@ if [ "$RC" -ne 0 ]; then
   esac
 fi
 
-# Outputs: real files of ours with one link each, under the caps, with the right magic bytes.
-check() {  # check <file> <missing-reason> <cap> <too-big-reason>
-  local f=$1
-  [ ! -L "$f" ] || failed symlink
-  [ -f "$f" ] || failed "$2"
-  [ "$(stat -c %h -- "$f")" = "1" ] || failed symlink
-  [ "$(stat -c %u -- "$f")" = "$(id -u)" ] || failed not_owner
-  [ "$(stat -c %s -- "$f")" -le "$3" ] || failed "$4"
-}
 GLB="$JOB/object.glb"
 PNG="$JOB/preview.png"
 check_outputs() {
