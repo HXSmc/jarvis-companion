@@ -326,7 +326,8 @@ function sendEvents(events) {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ events: events })
-  }).then(function (res) { if (res.status === 401) expired(); else kickFrame(); }).catch(function () {});
+  }).then(function (res) { if (res.status === 401) expired(); else kickFrame(); return res.ok; })
+    .catch(function () { return false; });
 }
 
 function takeMods() {
@@ -403,12 +404,34 @@ sleepBtn.addEventListener("click", function () {
 });
 
 var textEl = document.getElementById("text");
+// The input route takes <=100 chars per text event, <=20 events per POST and
+// 60 events per 2 s, so a long paste goes as 100-code-point chunks in batches
+// of 20, one batch a second, in order. Newlines become spaces: a typed newline
+// would press Return mid-paste and submit early.
+function textChunks(s) {
+  var cps = Array.from(s.replace(/\r?\n/g, " ")), out = [];
+  for (var i = 0; i < cps.length; i += 100) out.push(cps.slice(i, i + 100).join(""));
+  return out;
+}
+function sendText(text, mods) {
+  var events = textChunks(text).map(function (t) { return { type: "text", text: t }; });
+  events.push({ type: "key", key: "return", mods: mods });
+  var batches = [];
+  for (var i = 0; i < events.length; i += 20) batches.push(events.slice(i, i + 20));
+  var step = function (n) {
+    if (n >= batches.length) return;
+    sendEvents(batches[n]).then(function (ok) {
+      if (ok === false) return showBanner("Text not fully sent (" + n * 20 + " of " + events.length + " parts)", false);
+      if (n + 1 < batches.length) setTimeout(function () { step(n + 1); }, 1000);
+    });
+  };
+  step(0);
+}
 textEl.addEventListener("keydown", function (e) {
   if (e.key !== "Enter" || !textEl.value) return;
-  var events = [{ type: "text", text: textEl.value.slice(0, 100) }];
-  events.push({ type: "key", key: "return", mods: takeMods() });
+  var text = textEl.value;
   textEl.value = "";
-  sendEvents(events);
+  sendText(text, takeMods());
 });
 
 // --- gestures on the canvas --------------------------------------------------
