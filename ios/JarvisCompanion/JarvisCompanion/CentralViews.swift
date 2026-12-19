@@ -127,6 +127,8 @@ struct CentralSession: Identifiable, Decodable, Equatable {
     let doneVerdictReason: String?
     let lifecycle: String?
     let purpose: String?
+    /// Router's plain sentence for why a session failed/blocked; absent or null on older routers.
+    let blockedReason: String?
     /// Engine owning this session ("claude" = Hub, nil = an older router).
     let engine: String?
     /// A local-only chat (no other model may touch it) and which machine answers it.
@@ -137,6 +139,15 @@ struct CentralSession: Identifiable, Decodable, Equatable {
     let card: CardInfo?
 
     var id: String { sessionId }
+
+    /// True for a session the router marked failed (state or health).
+    var isFailed: Bool { state == "failed" || health == "failed" }
+
+    /// The router's failure reason, trimmed; nil when missing, null or blank.
+    var failedReason: String? {
+        guard isFailed, let text = blockedReason?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
+        return text
+    }
 
     /// Contract roles (fable2-watchdog-roles-app-side.md): the sprite route's
     /// allowlist (gateway/sprites.py ROLES) falls back to WORKER for anything
@@ -199,6 +210,7 @@ struct CentralSession: Identifiable, Decodable, Equatable {
     func statusLine(now: Date) -> (text: String, color: Color)? {
         let ago = CentralTime.parse(lastActivityAt ?? updatedAt).map { CentralTime.ago($0, now: now) }
         let fallback = phase == "in_review" ? "waiting" : phase == "in_progress" ? "working" : nil
+        if isFailed { return ("Failed", .jarvisDanger) }
         // New health enum: working | quiet | waiting | idle | done | attention | failed
         // (router session ce03d92a). "waiting_for_owner"/"stalled" are the old
         // values, kept so an older router's cache doesn't go blank mid-rollout.
@@ -207,7 +219,7 @@ struct CentralSession: Identifiable, Decodable, Equatable {
             return (attentionReason.map { "Needs attention: \($0)" } ?? "Needs attention", .jarvisDanger)
         case "waiting", "waiting_for_owner":
             return ("Waiting for you", .jarvisAccent)
-        case "stalled", "failed":
+        case "stalled":
             return (ago.map { "Stalled, no activity \($0)" } ?? "Stalled", .jarvisDanger)
         case "quiet":
             // Busy but silent, NOT stuck — this is the "fixes DONE card showing
@@ -260,13 +272,23 @@ struct StatusLine: View {
     var body: some View {
         TimelineView(.periodic(from: .now, by: 5)) { context in
             if let status = session.statusLine(now: context.date) {
-                HStack(spacing: 6) {
-                    Circle().fill(status.color).frame(width: 6, height: 6)
-                    Text(status.text)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundColor(status.color)
-                        .lineLimit(1)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Circle().fill(status.color).frame(width: 6, height: 6)
+                        Text(status.text)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(status.color)
+                            .lineLimit(1)
+                    }
+                    if let reason = session.failedReason {
+                        Text(reason)
+                            .font(.footnote)
+                            .foregroundColor(.jarvisMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                    }
                 }
+                .accessibilityElement(children: .combine)
             }
         }
     }

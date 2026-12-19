@@ -529,3 +529,35 @@ final class CardSnapshotTests: XCTestCase {
         add(attachment)
     }
 }
+
+/// Failed sessions show "Failed" plus the router's blocked_reason (not "Stalled").
+@MainActor
+final class FailedStatusTests: XCTestCase {
+    private func make(_ extra: String) throws -> CentralSession {
+        try CardSnapshotTests.session("""
+        {"session_id": "bd647772", "state": "failed", "health": "failed", "phase": "in_progress"\(extra)}
+        """)
+    }
+
+    func testFailedShowsReason() throws {
+        let s = try make(", \"blocked_reason\": \"The local model leg was stopped by the watchdog.\"")
+        XCTAssertEqual(s.statusLine(now: Date())?.text, "Failed")
+        XCTAssertEqual(s.failedReason, "The local model leg was stopped by the watchdog.")
+    }
+
+    func testFailedWithMissingOrNullReason() throws {
+        for extra in ["", ", \"blocked_reason\": null", ", \"blocked_reason\": \"  \""] {
+            let s = try make(extra)
+            XCTAssertEqual(s.statusLine(now: Date())?.text, "Failed")
+            XCTAssertNil(s.failedReason)
+        }
+    }
+
+    func testStalledStaysForQuietStaleSessions() throws {
+        let s = try CardSnapshotTests.session("""
+        {"session_id": "x", "state": "running", "health": "stalled", "last_activity_at": "2026-12-20T00:00:00Z"}
+        """)
+        XCTAssertTrue(s.statusLine(now: Date())?.text.hasPrefix("Stalled") == true)
+        XCTAssertNil(s.failedReason)
+    }
+}
