@@ -51,6 +51,7 @@ MINIPC_VNC_DETAIL = "minipc target uses the VNC websocket"
 
 SCREEN_HTML = Path(__file__).resolve().parent / "static" / "screen.html"
 CURSOR_JS = SCREEN_HTML.parent / "cursor.js"
+STREAM_JS = SCREEN_HTML.parent / "stream.js"
 
 NOT_AUTHENTICATED = "not authenticated"
 SHARED_TOKEN_DETAIL = "shared token not valid for screen"
@@ -344,11 +345,12 @@ async def screen_page(request: Request, boot: str | None = Query(default=None)) 
             kind = "boot"
     if kind is None:
         kind = _require(request)
-    # Serve-time inline: cursor.js is spliced into the page's placeholder
-    # script tag — one request, no extra route, no separate cacheable fetch.
+    # Serve-time inline: cursor.js and stream.js are spliced into the page's placeholder
+    # script tags — one request, no extra route, no separate cacheable fetch.
     # frame-ancestors 'self': only the desktop page may frame it (ts.net is a
     # public suffix, so a tailnet sibling counts as same-site for cookies).
-    response = HTMLResponse(SCREEN_HTML.read_text().replace("/*CURSOR_JS*/", CURSOR_JS.read_text()),
+    page = SCREEN_HTML.read_text().replace("/*CURSOR_JS*/", CURSOR_JS.read_text())
+    response = HTMLResponse(page.replace("/*STREAM_JS*/", STREAM_JS.read_text()),
                             headers={"Content-Security-Policy": "frame-ancestors 'self'"})
     if kind in ("bearer", "boot"):
         set_session_cookie(response)

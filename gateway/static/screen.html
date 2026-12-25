@@ -169,6 +169,7 @@
 <textarea id="kbd" autocapitalize="off" autocorrect="off" autocomplete="off"
   spellcheck="false" aria-label="Mini PC keyboard input"></textarea>
 <script>/*CURSOR_JS*/</script>
+<script>/*STREAM_JS*/</script>
 <script>
 "use strict";
 // Auth rides the HttpOnly screen_session cookie (or Bearer); nothing sensitive
@@ -217,6 +218,7 @@ function setView(v) {
   if (v.z === view.z && v.x === view.x && v.y === view.y) return;
   view = v;
   applyView();
+  checkCrop();
   kickFrame(); // fetch the new region now
 }
 
@@ -233,16 +235,27 @@ function refreshBanner() {
   if (state.windows && state.windows.online === false) return showBanner(BANNER_PC, false);
   hideBanner();
 }
-function expired() { showBanner(BANNER_EXPIRED, true); }
+function expired() { showBanner(BANNER_EXPIRED, true); syncStream(); }
 
 // --- frame loop ------------------------------------------------------------
+// Full device pixels (iPhone = 3x): at 2x the Mac's text was a smear. Sized from
+// the space the frame can fill, not the canvas: the canvas starts at 320 px, so
+// on a big window its own width never let the frame grow.
+function framePx() { return fitView() * Math.min(window.devicePixelRatio || 1, 3); }
+
+var drawnTarget = null;   // whose picture the canvas holds
+function sizeCanvas(w, h) {
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w; canvas.height = h;
+    if (drawnTarget === target) resyncCursor(); // JPEG <-> video of one screen: the pointer stays put
+    syncCursorToFrame();
+  }
+  drawnTarget = target;
+}
+
 function pullFrame() {
   if (target === "windows" && pcSleeping) return Promise.resolve(); // don't wake it back up
-  // Full device pixels (iPhone = 3x): at 2x the Mac's text was a smear.
-  var dpr = Math.min(window.devicePixelRatio || 1, 3);
-  // Size from the space the frame can fill, not the canvas: the canvas starts
-  // at 320 px, so on a big window its own width never let the frame grow.
-  var w = Math.min(1600, Math.max(320, Math.round(fitView() * dpr)));
+  var w = Math.min(1600, Math.max(320, Math.round(framePx())));
   var headers = {};
   if (etag) headers["If-None-Match"] = etag;
   // q70: text edges stay clean (q55 rang around every glyph), ~35% more bytes
@@ -263,16 +276,14 @@ function pullFrame() {
         // frame decodes. seq drops a late decode that a newer frame beat.
         var mine = ++frameSeq;
         decodeFrame(blob).then(function (img) {
-          if (mine < drawnSeq) return closeFrame(img);
+          if (mine < drawnSeq || videoOn) return closeFrame(img);
           drawnSeq = mine;
           var iw = img.naturalWidth || img.width, ih = img.naturalHeight || img.height;
-          var dimsChanged = canvas.width !== iw || canvas.height !== ih;
-          if (dimsChanged) { canvas.width = iw; canvas.height = ih; }
+          sizeCanvas(iw, ih);
           ctx.drawImage(img, 0, 0);
           closeFrame(img);
           shown = region;
           applyView();
-          if (dimsChanged) syncCursorToFrame();
         }).catch(function () {});
       });
     })
@@ -298,8 +309,8 @@ var loopTimer = null, pulling = false;
 var pullAgain = false;    // input landed mid-pull: that pull may predate it
 function frameLoop() {
   if (stopped) return;
-  if (target === "minipc") {
-    loopTimer = setTimeout(frameLoop, 1000); // noVNC owns the stream; no JPEG pulls
+  if (target === "minipc" || videoOn) {
+    loopTimer = setTimeout(frameLoop, 1000); // noVNC or the video owns the picture; no JPEG pulls
     return;
   }
   pulling = true;
@@ -315,6 +326,42 @@ function kickFrame() {
   if (pulling) { pullAgain = true; return; }
   clearTimeout(loopTimer);
   frameLoop();
+}
+
+// --- live video (stream.js) --------------------------------------------------
+// H.264 for Mac and PC, drawn into the same canvas. JPEG pulls run until a video
+// frame is on screen and start again the moment the stream drops or pauses.
+var videoOn = false;      // the canvas holds a video frame
+var videoW = 0;           // video width in px, 0 = no video
+var cropping = false;     // stream paused: zoomed in past the video's own pixels
+
+function backToJpeg() { videoOn = false; etag = null; kickFrame(); }
+
+function checkCrop() {
+  if (!videoW || needsCrop(view.z, framePx(), videoW) === cropping) return;
+  cropping = !cropping;
+  live.pause(cropping);
+  if (cropping) backToJpeg();
+}
+
+var live = createStreamClient({
+  onFrame: function (frame) {
+    if (videoW !== frame.displayWidth) { videoW = frame.displayWidth; checkCrop(); }
+    if (!cropping) {
+      sizeCanvas(frame.displayWidth, frame.displayHeight);
+      ctx.drawImage(frame, 0, 0);
+      videoOn = true;
+      shown = { z: 1, x: 0, y: 0 };
+      applyView();
+    }
+    frame.close();
+  },
+  onDown: function () { videoW = 0; cropping = false; backToJpeg(); }
+});
+
+function syncStream() {
+  if (stopped || document.hidden || target === "minipc" || (target === "windows" && pcSleeping)) live.stop();
+  else live.start(target);
 }
 
 // --- input -----------------------------------------------------------------
@@ -385,6 +432,7 @@ sleepBtn.addEventListener("click", function () {
   }
   sleepBtn.disabled = true;
   sleepBtn.textContent = "PC going to sleep…";
+  if (target === "windows") live.stop(); // an open stream would keep the PC awake
   // Set BEFORE the request fires: the agent acks fast enough that the frame
   // loop's next tick can land inside the suspend grace window and round-trip
   // over the same websocket, which keeps the PC awake right after it suspends.
@@ -392,10 +440,10 @@ sleepBtn.addEventListener("click", function () {
   fetch("/screen/windows/sleep", { method: "POST" })
     .then(function (res) {
       if (res.status === 401) return expired();
-      if (!res.ok) { sleepBtn.textContent = "Sleep failed — PC offline?"; pcSleeping = false; }
+      if (!res.ok) { sleepBtn.textContent = "Sleep failed — PC offline?"; pcSleeping = false; syncStream(); }
       // 200: ack received, the PC suspends; the offline banner follows on its own
     })
-    .catch(function () { sleepBtn.textContent = "Sleep failed — PC offline?"; pcSleeping = false; });
+    .catch(function () { sleepBtn.textContent = "Sleep failed — PC offline?"; pcSleeping = false; syncStream(); });
   setTimeout(function () {
     sleepBtn.disabled = false;
     sleepArmed = null;
@@ -634,7 +682,7 @@ function fitView() {
   cursorWrap.style.height = Math.floor(w / ratio) + "px";
   return w;
 }
-window.addEventListener("resize", function () { fitView(); applyView(); positionCursor(); });
+window.addEventListener("resize", function () { fitView(); applyView(); positionCursor(); checkCrop(); });
 
 function syncCursorToFrame() {
   var d = frameSize();
@@ -760,6 +808,7 @@ document.addEventListener("visibilitychange", function () {
   cancelCursorGesture();
   ptrs.clear(); pinchPrev = null;
   endGesture();
+  syncStream();
   if (document.hidden) disconnectVnc();
   else if (target === "minipc" && !rfb) connectVnc();
 });
@@ -767,6 +816,7 @@ window.addEventListener("pagehide", function () {
   cancelCursorGesture();
   ptrs.clear(); pinchPrev = null;
   endGesture();
+  live.stop();
   disconnectVnc();
 });
 canvas.addEventListener("lostpointercapture", cursorCancel);
@@ -1090,6 +1140,7 @@ function pollStatus() {
         return res.json().then(function (s) {
           state[t] = s;
           if (t === "windows" && s.online) pcSleeping = false; // back up, safe to poll frames again
+          syncStream(); // no-op unless the PC just came back
         });
       })
       .then(refreshBanner)
@@ -1152,6 +1203,7 @@ function setTarget(t) {
   pollStatus();
   if (t === "minipc") connectVnc();
   else { syncCursorToFrame(); pullFrame(); }
+  syncStream();
 }
 
 document.querySelectorAll("#seg button").forEach(function (b) {
@@ -1164,6 +1216,7 @@ renderSeg();
 pollStatus();
 setInterval(pollStatus, 10000);
 frameLoop();
+syncStream();
 </script>
 </body>
 </html>
