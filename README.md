@@ -246,6 +246,61 @@ arrives. Put your sender domains in `JARVIS_VENDOR_DOMAINS` and write
   every 300 ms when idle.
 - Disable with `SCREEN_CONTROL=0` and restart. Smoke test: `.venv/bin/python -m mac.screen.smoke`.
 
+#### Live video (H.264)
+
+Off until you list a target in `SCREEN_STREAM_TARGETS`. The page then swaps its JPEG or noVNC
+picture for hardware-encoded video. It goes back by itself when the stream drops, the browser has
+no hardware decoder, or you zoom in past the video's own pixels.
+
+| Target | Capture and encoder | Route to the phone |
+|---|---|---|
+| `mac` | ScreenCaptureKit, VideoToolbox, 1440 px wide | straight from the Mac's gateway, never through the box |
+| `windows` | ffmpeg `ddagrab`, `h264_nvenc`, native size | the agent sends it to the gateway, which passes it on |
+| `minipc` | ffmpeg `x11grab`, `h264_vaapi`, native size | from the gateway; noVNC stays connected for input |
+
+| Setting | Set it on | Value |
+|---|---|---|
+| `SCREEN_STREAM_TARGETS` | every gateway | comma list of `mac`, `windows`, `minipc` |
+| `SCREEN_STREAM_ORIGINS` | the Mac's gateway | exact `https://` origin of the page that may open the Mac stream |
+| `SCREEN_STREAM_DISPLAY` | the mini PC | X display, default `:1` |
+| `JARVIS_FFMPEG` | the Windows PC | absolute path to `ffmpeg.exe`; default is WinGet's per-user link |
+
+- **Mac:** run `scripts/install-screen-stream.sh` (`--dry-run` shows what it does). It compiles the
+  helper into `~/.jarvis/bin` and needs the Xcode command line tools. With the page on the box, put
+  `mac` in the setting on both gateways and the box's `/screen` origin in the Mac's `SCREEN_STREAM_ORIGINS`.
+- **Windows:** `winget install -e --id BtbN.FFmpeg.LGPL.9.0 --scope user`, then rerun
+  `windows/install.ps1`, which checks for ffmpeg but never installs it. Needs an NVIDIA GPU.
+- **Mini PC:** the service needs the GPU's render node. Run
+  `sudo systemctl edit jarvis-gateway.service`, add the two lines below, and restart the unit.
+  Only the service gets the group, not your login.
+
+  ```ini
+  [Service]
+  SupplementaryGroups=render
+  ```
+
+  On a GPU like the one we tested, leave `minipc` out of `SCREEN_STREAM_TARGETS`. Its VAAPI driver has
+  no rate limit, so keyframes are large, and noVNC is faster on a mostly still screen: 33 ms against
+  50 ms on a direct link, and 100 ms against 716 ms (p50) on a simulated phone link.
+
+Each session logs one line when it ends, for example
+`screen stream: target=mac secs=61 frames=1500 p50=88 p95=170 fps=24.6 hw=1 code=1001`. `p50` and
+`p95` are milliseconds until the frame is decoded. The Mac counts from capture; the other two count
+from when ffmpeg emits the frame, so capture and encoding time are missing there.
+`hw=0` means the browser had no hardware decoder.
+
+| Close code | Meaning |
+|---|---|
+| 1008 | not signed in, or the wrong Origin |
+| 1009 | a message was too big |
+| 4004 | two viewers already watch this target |
+| 4005 | this target cannot stream here: not listed, no helper or ffmpeg, no access to the render node, no `h264_nvenc` in the PC's ffmpeg, or an old agent |
+| 4006 | the capture stopped or went silent, the PC is offline, or the Mac or mini PC has no hardware encoder |
+| 4007 | the viewer went silent |
+
+To turn one target off, take it out of `SCREEN_STREAM_TARGETS` and restart that gateway. An empty
+list turns all video off, and JPEG and noVNC work as before.
+
 ### Box deploy (Linux mini PC)
 
 The box runs the gateway from a checkout that tracks `origin/main` and only

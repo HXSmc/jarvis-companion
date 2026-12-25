@@ -64,7 +64,10 @@
      max constraints keep the wrapper exactly the canvas's rendered size
      (ratio is re-synced from the frame in JS). */
   #cwrap { position: relative; max-width: 100%; max-height: 100%; aspect-ratio: 4 / 3; }
-  #cwrap canvas { display: block; width: 100%; height: 100%; }
+  /* overflow: the canvas is CSS-transformed during pinch/pan until the new crop lands;
+     touch-action none: a pinch is our zoom (sharp crop), not iOS page zoom (blurry) */
+  #cwrap { overflow: hidden; }
+  #cwrap canvas { display: block; width: 100%; height: 100%; transform-origin: 0 0; touch-action: none; }
   #cwrap.cur, #cwrap.cur canvas { touch-action: none; }
   #cursor {
     display: none; position: absolute; left: 0; top: 0;
@@ -93,9 +96,14 @@
     position: fixed; top: 46px; left: 8px; right: 8px; z-index: 10;
     text-align: center; color: #aaa; font-size: 12px; pointer-events: none;
   }
-  /* Mini PC landscape = full screen: chrome hidden, #vnc fills the viewport
-     and noVNC re-fits the whole desktop to it. Only ⌨ stays reachable, as a
-     corner button. */
+  /* Landscape = full screen on every target: chrome hidden, the frame (JPEG
+     canvas or noVNC) fills the viewport. One corner button stays reachable:
+     Mini PC = ⌨ (iOS keyboard), Mac/PC = the key + text bar as an overlay
+     (body.bar-open). Rotate back to portrait to switch target or close.
+     body.landscape comes from the DEVICE orientation (JS below), never from
+     (orientation: landscape): the iOS keyboard shrinks the web view until a
+     portrait viewport is wider than tall, which hid the bar under the focused
+     text field and closed the keyboard. */
   #kbd-fab {
     display: none; position: fixed; right: 12px; bottom: 12px; z-index: 10;
     width: 44px; height: 44px; border: 0; border-radius: 22px;
@@ -103,11 +111,16 @@
     touch-action: manipulation;
   }
   #kbd-fab.on { background: rgba(10,132,255,.85); }
-  @media (orientation: landscape) {
-    body.minipc #seg, body.minipc #vnc-hint, body.minipc #bar { display: none; }
-    body.minipc #wrap { inset: 0; }
-    body.minipc #kbd-fab { display: block; }
+  body.landscape #seg, body.landscape #vnc-hint, body.landscape #bar { display: none; }
+  body.landscape #wrap { inset: 0; }
+  body.landscape #kbd-fab { display: block; }
+  body.landscape:not(.minipc).bar-open #bar {
+    display: flex;
+    padding-left: max(6px, env(safe-area-inset-left));
+    padding-right: max(6px, env(safe-area-inset-right));
   }
+  body.landscape:not(.minipc).bar-open #wrap { inset: 0 0 96px 0; }
+  body.landscape:not(.minipc).bar-open #kbd-fab { bottom: 108px; }
   /* off-screen, NOT display:none — iOS won't focus a hidden field */
   #kbd {
     position: absolute; left: -9999px; top: 0; width: 1px; height: 1px; opacity: 0;
@@ -138,6 +151,7 @@
       <button type="button" class="key" data-k="esc">esc</button>
       <button type="button" class="key" data-k="delete">del</button>
       <button type="button" class="key" data-k="tab">tab</button>
+      <button type="button" class="key" data-k="return">enter</button>
       <button type="button" class="key" data-k="left">&#8592;</button>
       <button type="button" class="key" data-k="up">&#8593;</button>
       <button type="button" class="key" data-k="down">&#8595;</button>
@@ -155,6 +169,7 @@
 <textarea id="kbd" autocapitalize="off" autocorrect="off" autocomplete="off"
   spellcheck="false" aria-label="Mini PC keyboard input"></textarea>
 <script>/*CURSOR_JS*/</script>
+<script>/*STREAM_JS*/</script>
 <script>
 "use strict";
 // Auth rides the HttpOnly screen_session cookie (or Bearer); nothing sensitive
@@ -176,6 +191,8 @@ var pcSleeping = false;   // true from sleep-tap fire until the status poll sees
 var lastInput = 0;        // ms timestamp of last input POST -> fps boost
 var state = { mac: null, windows: null };
 var mods = [];            // sticky modifiers, consumed by the next key event
+var view = { z: 1, x: 0, y: 0 };  // pinch zoom the user wants (cursor.js clampView)
+var shown = { z: 1, x: 0, y: 0 }; // region the canvas pixels actually hold
 
 // Pause between pulls: back-to-back while the user is driving (the server's
 // capture + round trip already paces it), short when idle so changes the user
@@ -185,9 +202,24 @@ function frameDelay() {
   return Date.now() - lastInput < 3000 ? 0 : 300;
 }
 
+// Pointer -> box space (0..1 across the visible box; the canvas itself may be
+// transformed mid-pinch). toScreen maps box space onto the remote screen.
 function norm(e) {
-  var r = canvas.getBoundingClientRect();
-  return { x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height };
+  var r = cursorWrap.getBoundingClientRect();
+  return { x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height, cx: e.clientX, cy: e.clientY };
+}
+function toScreen(p) { return viewToScreen(view, p.x, p.y); }
+
+function applyView() {
+  canvas.style.transform = view.z === shown.z && view.x === shown.x && view.y === shown.y
+    ? "" : viewTransform(shown, view, cursorWrap.clientWidth, cursorWrap.clientHeight);
+}
+function setView(v) {
+  if (v.z === view.z && v.x === view.x && v.y === view.y) return;
+  view = v;
+  applyView();
+  checkCrop();
+  kickFrame(); // fetch the new region now
 }
 
 // --- banners ---------------------------------------------------------------
@@ -203,37 +235,55 @@ function refreshBanner() {
   if (state.windows && state.windows.online === false) return showBanner(BANNER_PC, false);
   hideBanner();
 }
-function expired() { showBanner(BANNER_EXPIRED, true); }
+function expired() { showBanner(BANNER_EXPIRED, true); syncStream(); }
 
 // --- frame loop ------------------------------------------------------------
+// Full device pixels (iPhone = 3x): at 2x the Mac's text was a smear. Sized from
+// the space the frame can fill, not the canvas: the canvas starts at 320 px, so
+// on a big window its own width never let the frame grow.
+function framePx() { return fitView() * Math.min(window.devicePixelRatio || 1, 3); }
+
+var drawnTarget = null;   // whose picture the canvas holds
+function sizeCanvas(w, h) {
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w; canvas.height = h;
+    if (drawnTarget === target) resyncCursor(); // JPEG <-> video of one screen: the pointer stays put
+    syncCursorToFrame();
+  }
+  drawnTarget = target;
+}
+
 function pullFrame() {
   if (target === "windows" && pcSleeping) return Promise.resolve(); // don't wake it back up
-  // The canvas has no zoom: past 2x the extra pixels are not visible, only slower.
-  var dpr = Math.min(window.devicePixelRatio || 1, 2);
-  // Size from the space the frame can fill, not the canvas: the canvas starts
-  // at 320 px, so on a big window its own width never let the frame grow.
-  var w = Math.min(1600, Math.max(320, Math.round(fitView() * dpr)));
+  var w = Math.min(1600, Math.max(320, Math.round(framePx())));
   var headers = {};
   if (etag) headers["If-None-Match"] = etag;
-  return fetch("/screen/" + target + "/frame?w=" + w + "&q=55", { headers: headers, cache: "no-store" })
+  // q70: text edges stay clean (q55 rang around every glyph), ~35% more bytes
+  var url = "/screen/" + target + "/frame?w=" + w + "&q=70";
+  if (view.z > 1) url += "&z=" + view.z.toFixed(4) + "&x=" + view.x.toFixed(5) + "&y=" + view.y.toFixed(5);
+  return fetch(url, { headers: headers, cache: "no-store" })
     .then(function (res) {
       if (res.status === 401) return expired();
       if (res.status === 304 || !res.ok) return; // 304: reuse last blob
       var et = res.headers.get("ETag");
+      // X-Crop "x,y,z" = the region this frame holds; absent = whole screen
+      // (an older Mac gateway or PC agent that ignores the zoom).
+      var xc = (res.headers.get("X-Crop") || "").split(",").map(Number);
+      var region = xc.length === 3 && xc[2] > 1 ? { x: xc[0], y: xc[1], z: xc[2] } : { z: 1, x: 0, y: 0 };
       return res.blob().then(function (blob) {
         if (et) etag = et;
         // Draw without holding up the loop: the next pull starts while this
         // frame decodes. seq drops a late decode that a newer frame beat.
         var mine = ++frameSeq;
         decodeFrame(blob).then(function (img) {
-          if (mine < drawnSeq) return closeFrame(img);
+          if (mine < drawnSeq || videoOn) return closeFrame(img);
           drawnSeq = mine;
           var iw = img.naturalWidth || img.width, ih = img.naturalHeight || img.height;
-          var dimsChanged = canvas.width !== iw || canvas.height !== ih;
-          if (dimsChanged) { canvas.width = iw; canvas.height = ih; }
+          sizeCanvas(iw, ih);
           ctx.drawImage(img, 0, 0);
           closeFrame(img);
-          if (dimsChanged) syncCursorToFrame();
+          shown = region;
+          applyView();
         }).catch(function () {});
       });
     })
@@ -259,8 +309,8 @@ var loopTimer = null, pulling = false;
 var pullAgain = false;    // input landed mid-pull: that pull may predate it
 function frameLoop() {
   if (stopped) return;
-  if (target === "minipc") {
-    loopTimer = setTimeout(frameLoop, 1000); // noVNC owns the stream; no JPEG pulls
+  if (target === "minipc" || videoOn) {
+    loopTimer = setTimeout(frameLoop, 1000); // noVNC or the video owns the picture; no JPEG pulls
     return;
   }
   pulling = true;
@@ -278,6 +328,45 @@ function kickFrame() {
   frameLoop();
 }
 
+// --- live video (stream.js) --------------------------------------------------
+// H.264 for Mac and PC, drawn into the same canvas. JPEG pulls run until a video
+// frame is on screen and start again the moment the stream drops or pauses.
+// The Mini PC draws it into noVNC's canvas instead (drawVncVideo below).
+var videoOn = false;      // the canvas holds a video frame
+var videoW = 0;           // video width in px, 0 = no video
+var cropping = false;     // stream paused: zoomed in past the video's own pixels
+
+function backToJpeg() { videoOn = false; etag = null; kickFrame(); }
+
+function checkCrop() {
+  if (!videoW || needsCrop(view.z, framePx(), videoW) === cropping) return;
+  cropping = !cropping;
+  live.pause(cropping);
+  if (cropping) backToJpeg();
+}
+
+var live = createStreamClient({
+  onFrame: function (frame) {
+    if (target === "minipc") { drawVncVideo(frame); return frame.close(); }
+    if (videoW !== frame.displayWidth) { videoW = frame.displayWidth; checkCrop(); }
+    if (!cropping) {
+      sizeCanvas(frame.displayWidth, frame.displayHeight);
+      ctx.drawImage(frame, 0, 0);
+      videoOn = true;
+      shown = { z: 1, x: 0, y: 0 };
+      applyView();
+    }
+    frame.close();
+  },
+  onDown: function () { videoW = 0; cropping = false; vncPixels(true); backToJpeg(); }
+});
+
+function syncStream() {
+  if (stopped || document.hidden || (target === "windows" && pcSleeping) ||
+      (target === "minipc" && (!vncUp || vncOnly))) live.stop();
+  else live.start(target);
+}
+
 // --- input -----------------------------------------------------------------
 function sendEvents(events) {
   if (target === "windows" && pcSleeping) return Promise.resolve(); // don't wake it back up
@@ -287,7 +376,8 @@ function sendEvents(events) {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ events: events })
-  }).then(function (res) { if (res.status === 401) expired(); else kickFrame(); }).catch(function () {});
+  }).then(function (res) { if (res.status === 401) expired(); else kickFrame(); return res.ok; })
+    .catch(function () { return false; });
 }
 
 function takeMods() {
@@ -345,6 +435,7 @@ sleepBtn.addEventListener("click", function () {
   }
   sleepBtn.disabled = true;
   sleepBtn.textContent = "PC going to sleep…";
+  if (target === "windows") live.stop(); // an open stream would keep the PC awake
   // Set BEFORE the request fires: the agent acks fast enough that the frame
   // loop's next tick can land inside the suspend grace window and round-trip
   // over the same websocket, which keeps the PC awake right after it suspends.
@@ -352,10 +443,10 @@ sleepBtn.addEventListener("click", function () {
   fetch("/screen/windows/sleep", { method: "POST" })
     .then(function (res) {
       if (res.status === 401) return expired();
-      if (!res.ok) { sleepBtn.textContent = "Sleep failed — PC offline?"; pcSleeping = false; }
+      if (!res.ok) { sleepBtn.textContent = "Sleep failed — PC offline?"; pcSleeping = false; syncStream(); }
       // 200: ack received, the PC suspends; the offline banner follows on its own
     })
-    .catch(function () { sleepBtn.textContent = "Sleep failed — PC offline?"; pcSleeping = false; });
+    .catch(function () { sleepBtn.textContent = "Sleep failed — PC offline?"; pcSleeping = false; syncStream(); });
   setTimeout(function () {
     sleepBtn.disabled = false;
     sleepArmed = null;
@@ -364,18 +455,40 @@ sleepBtn.addEventListener("click", function () {
 });
 
 var textEl = document.getElementById("text");
+// The input route takes <=100 chars per text event, <=20 events per POST and
+// 60 events per 2 s, so a long paste goes as 100-code-point chunks in batches
+// of 20, one batch a second, in order. Newlines become spaces: a typed newline
+// would press Return mid-paste and submit early.
+function textChunks(s) {
+  var cps = Array.from(s.replace(/\r?\n/g, " ")), out = [];
+  for (var i = 0; i < cps.length; i += 100) out.push(cps.slice(i, i + 100).join(""));
+  return out;
+}
+function sendText(text, mods) {
+  var events = textChunks(text).map(function (t) { return { type: "text", text: t }; });
+  events.push({ type: "key", key: "return", mods: mods });
+  var batches = [];
+  for (var i = 0; i < events.length; i += 20) batches.push(events.slice(i, i + 20));
+  var step = function (n) {
+    if (n >= batches.length) return;
+    sendEvents(batches[n]).then(function (ok) {
+      if (ok === false) return showBanner("Text not fully sent (" + n * 20 + " of " + events.length + " parts)", false);
+      if (n + 1 < batches.length) setTimeout(function () { step(n + 1); }, 1000);
+    });
+  };
+  step(0);
+}
 textEl.addEventListener("keydown", function (e) {
   if (e.key !== "Enter" || !textEl.value) return;
-  var events = [{ type: "text", text: textEl.value.slice(0, 100) }];
-  events.push({ type: "key", key: "return", mods: takeMods() });
+  var text = textEl.value;
   textEl.value = "";
-  sendEvents(events);
+  sendText(text, takeMods());
 });
 
 // --- gestures on the canvas --------------------------------------------------
 var ptrs = new Map();      // pointerId -> {x, y} normalized
 var gesture = null;        // active single-pointer drag/tap candidate
-var lastTap = { t: 0, timer: null };
+var lastTap = { t: 0 };
 var pinchPrev = null;      // two-finger centroid for scroll
 var hoverAt = 0;
 // ponytail: tap waits 300 ms so a second tap upgrades to dblclick in the same
@@ -387,6 +500,12 @@ function endGesture() {
   gesture = null;
 }
 
+// Two fingers: pinch = zoom (sharp crop of that region), same-spread move =
+// scroll the remote. The first 8% spread change or 1% centroid move decides.
+var twoFinger = null;      // {d0, c0, v0, mode: null|"zoom"|"scroll"}
+
+function spread(a, b) { return Math.hypot(a.cx - b.cx, a.cy - b.cy); }
+
 canvas.addEventListener("pointerdown", function (e) {
   if (cursorMode) return cursorDown(e);
   e.preventDefault();
@@ -394,13 +513,15 @@ canvas.addEventListener("pointerdown", function (e) {
   var p = norm(e);
   ptrs.set(e.pointerId, p);
   pinchPrev = null;
+  twoFinger = null;
   if (ptrs.size === 1) {
     endGesture();
-    gesture = { x0: p.x, y0: p.y, moved: false, long: false };
+    var sp = toScreen(p);
+    gesture = { x0: p.x, y0: p.y, sx: sp.x, sy: sp.y, last: p, moved: false, long: false, pan: false };
     gesture.timer = setTimeout(function () {
       if (gesture && !gesture.moved) {
         gesture.long = true;
-        sendEvents([{ type: "right", x: gesture.x0, y: gesture.y0 }]);
+        sendEvents([{ type: "right", x: gesture.sx, y: gesture.sy }]);
       }
     }, LONGPRESS_MS);
   }
@@ -415,21 +536,39 @@ canvas.addEventListener("pointermove", function (e) {
     var ids = Array.from(ptrs.keys());
     var a = ptrs.get(ids[0]), b = ptrs.get(ids[1]);
     var c = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
-    if (pinchPrev) {
-      var dy = c.y - pinchPrev.y;
-      if (Math.abs(dy) > 0.01) sendEvents([{ type: "scroll", x: c.x, y: c.y, dy: dy }]);
-    }
-    pinchPrev = c;
+    var d = spread(a, b);
     endGesture();
+    if (!twoFinger) twoFinger = { d0: d, c0: c, v0: view, mode: null };
+    if (!twoFinger.mode) {
+      if (twoFinger.d0 > 0 && Math.abs(d / twoFinger.d0 - 1) > 0.08) twoFinger.mode = "zoom";
+      else if (Math.hypot(c.x - twoFinger.c0.x, c.y - twoFinger.c0.y) > 0.01) twoFinger.mode = "scroll";
+    }
+    if (twoFinger.mode === "zoom") {
+      setView(pinchView(twoFinger.v0, twoFinger.c0, c, d / twoFinger.d0));
+    } else if (twoFinger.mode === "scroll") {
+      if (pinchPrev) {
+        var dy = c.y - pinchPrev.y;
+        var sc = toScreen(c);
+        if (Math.abs(dy) > 0.01) sendEvents([{ type: "scroll", x: sc.x, y: sc.y, dy: dy }]);
+      }
+      pinchPrev = c;
+    }
     return;
   }
   if (gesture) {
     if (Math.abs(p.x - gesture.x0) > MOVE_THRESH || Math.abs(p.y - gesture.y0) > MOVE_THRESH)
       gesture.moved = true;
+    // Zoomed in: one finger pans the view (like a photo), not a remote drag.
+    if (gesture.moved && view.z > 1) {
+      gesture.pan = true;
+      setView(panView(view, p.x - gesture.last.x, p.y - gesture.last.y));
+    }
+    gesture.last = p;
   } else if (e.pointerType === "mouse" && Date.now() - hoverAt > 150) {
     // hover move, mouse only, throttled to the rate-limit budget
     hoverAt = Date.now();
-    sendEvents([{ type: "move", x: p.x, y: p.y }]);
+    var hp = toScreen(p);
+    sendEvents([{ type: "move", x: hp.x, y: hp.y }]);
   }
 });
 
@@ -440,29 +579,24 @@ canvas.addEventListener("pointerup", function (e) {
   if (!gesture) return;
   var g = gesture;
   endGesture();
-  if (g.long || ptrs.size > 0) return;
+  if (g.long || g.pan || ptrs.size > 0) return;
   if (g.moved) {
-    sendEvents([{ type: "drag", x: g.x0, y: g.y0, dx: g.x - g.x0, dy: g.y - g.y0 }]);
+    var end = toScreen(g.last);
+    sendEvents([{ type: "drag", x: g.sx, y: g.sy, dx: end.x - g.sx, dy: end.y - g.sy }]);
     return;
   }
+  // The tap goes out now (no 300 ms wait for a possible second tap). A quick
+  // second tap completes the double click: the Mac needs an explicit
+  // click-count-2 click; Windows counts two plain clicks itself.
   var now = Date.now();
-  if (now - lastTap.t < TAP_MS) {
-    if (lastTap.timer) clearTimeout(lastTap.timer);
-    lastTap = { t: 0, timer: null };
-    sendEvents([{ type: "dblclick", x: g.x0, y: g.y0 }]);
-  } else {
-    var x0 = g.x0, y0 = g.y0;
-    lastTap = {
-      t: now, timer: setTimeout(function () {
-        sendEvents([{ type: "tap", x: x0, y: y0 }]);
-      }, TAP_MS)
-    };
-  }
+  var second = now - lastTap.t < TAP_MS;
+  lastTap = { t: second ? 0 : now };
+  sendEvents([{ type: second && target === "mac" ? "dblclick" : "tap", x: g.sx, y: g.sy }]);
 });
 
 canvas.addEventListener("pointercancel", function (e) {
   if (cursorMode) return cursorCancel(e);
-  ptrs.clear(); pinchPrev = null; endGesture();
+  ptrs.clear(); pinchPrev = null; twoFinger = null; endGesture();
 });
 canvas.addEventListener("contextmenu", function (e) { e.preventDefault(); });
 
@@ -470,15 +604,18 @@ canvas.addEventListener("wheel", function (e) {
   e.preventDefault();
   if (cursorMode) return; // no scroll in cursor mode — toggle OFF to scroll
   var p = norm(e);
+  // trackpad pinch / ctrl+wheel in a desktop browser = zoom, like a phone pinch
+  if (e.ctrlKey) return setView(pinchView(view, p, p, Math.exp(-e.deltaY / 100)));
+  var sp = toScreen(p);
   var dy = Math.max(-1, Math.min(1, e.deltaY / 400));
-  sendEvents([{ type: "scroll", x: p.x, y: p.y, dy: dy }]);
+  sendEvents([{ type: "scroll", x: sp.x, y: sp.y, dy: dy }]);
 }, { passive: false });
 
 // --- cursor mode (Cursor toggle in #bar) -------------------------------------
 // Drag moves a virtual pointer (cursor.js math), taps/long-press click where
 // the POINTER is, never where the finger is. First pointer only; no dblclick,
 // no scroll while ON. Mode is a localStorage preference; position is per-tab
-// (sessionStorage). Shared across targets — a frame-size mismatch re-centres.
+// (sessionStorage), one per target, rescaled to whatever picture is up.
 var cursorMode = false;
 var cursorWrap = document.getElementById("cwrap");
 var cursorEl = document.getElementById("cursor");
@@ -522,7 +659,7 @@ function positionCursor() {
 function saveCursorPos() {
   var d = frameSize();
   try {
-    sessionStorage.setItem("screen.cursorPos",
+    sessionStorage.setItem("screen.cursorPos." + target,
       JSON.stringify({ x: cursor.x, y: cursor.y, frameW: d.w, frameH: d.h }));
   } catch (err) {} // private mode can throw
 }
@@ -548,7 +685,7 @@ function fitView() {
   cursorWrap.style.height = Math.floor(w / ratio) + "px";
   return w;
 }
-window.addEventListener("resize", function () { fitView(); positionCursor(); });
+window.addEventListener("resize", function () { fitView(); applyView(); positionCursor(); checkCrop(); });
 
 function syncCursorToFrame() {
   var d = frameSize();
@@ -556,10 +693,9 @@ function syncCursorToFrame() {
   fitView();
   var p = null;
   try {
-    p = JSON.parse(sessionStorage.getItem("screen.cursorPos") || "null");
+    p = JSON.parse(sessionStorage.getItem("screen.cursorPos." + target) || "null");
   } catch (err) {} // private mode can throw
-  cursor = p && p.frameW === d.w && p.frameH === d.h
-    ? p : initialCursor(d.w, d.h);
+  cursor = rescaleCursor(p, d.w, d.h);
   cursor.x = Math.min(Math.max(cursor.x, 0), d.w - 1);
   cursor.y = Math.min(Math.max(cursor.y, 0), d.h - 1);
   positionCursor();
@@ -580,7 +716,7 @@ function applyCursorMode(on) {
   cursorBtn.setAttribute("aria-pressed", on ? "true" : "false");
   cancelCursorGesture();
   ptrs.clear(); pinchPrev = null; endGesture(); // no stale direct-mode state across a mid-gesture toggle
-  if (on) { vncZoomReset(); positionCursor(); } // cursor overlay math assumes the fit scale
+  if (on) { vncZoomReset(); setView({ z: 1, x: 0, y: 0 }); positionCursor(); } // cursor overlay math assumes the fit scale
 }
 
 function setCursorMode(on) {
@@ -674,6 +810,7 @@ document.addEventListener("visibilitychange", function () {
   cancelCursorGesture();
   ptrs.clear(); pinchPrev = null;
   endGesture();
+  syncStream();
   if (document.hidden) disconnectVnc();
   else if (target === "minipc" && !rfb) connectVnc();
 });
@@ -681,6 +818,7 @@ window.addEventListener("pagehide", function () {
   cancelCursorGesture();
   ptrs.clear(); pinchPrev = null;
   endGesture();
+  live.stop();
   disconnectVnc();
 });
 canvas.addEventListener("lostpointercapture", cursorCancel);
@@ -741,6 +879,8 @@ function connectVnc() {
     rfb.showDotCursor = true;
     rfb.addEventListener("connect", function () {
       vncUp = true;
+      vncOnly = false;
+      syncStream();
       vncRetried = false;
       // ponytail: pointerEvent is semi-private noVNC API — hide the Cursor
       // toggle if it ever disappears, so cursor mode can't half-work
@@ -759,6 +899,7 @@ function connectVnc() {
       if (rfb !== myRfb) return; // stale event from a superseded instance
       rfb = null;
       vncUp = false;
+      syncStream();
       renderSeg();
       vncCaption("disconnected — tap to retry");
       if (hiddenClose) { hiddenClose = false; return; } // page hid: no auto-retry fight
@@ -785,6 +926,35 @@ function connectVnc() {
       }, 3000);
     }
   });
+}
+
+// Live video over noVNC: its socket stays the input path, its pixels stop. The
+// frame goes into noVNC's own canvas, so scaling, pinch and touch mapping hold.
+// ponytail: _sock and the continuous-updates fields are private noVNC (hash-pinned
+// 1.3.0). With updates off TigerVNC sends nothing and noVNC asks for nothing.
+var vncVideo = false;     // noVNC's pixels are off, video draws its canvas
+var vncOnly = false;      // this RFB session cannot take the video
+
+function vncPixels(on) {
+  if (vncVideo !== on) return;
+  vncVideo = !on;
+  if (!rfb) return;       // a new session starts with its own pixels
+  if (!on) return RFB.messages.enableContinuousUpdates(rfb._sock, false, 0, 0, 0, 0);
+  rfb._enabledContinuousUpdates = true;
+  rfb._updateContinuousUpdates();
+  RFB.messages.fbUpdateRequest(rfb._sock, false, 0, 0, rfb._fbWidth, rfb._fbHeight);
+}
+
+function drawVncVideo(frame) {
+  var cv = vncCanvas();
+  // Same size, not only same shape: after a mode change the capture keeps its old area.
+  if (!cv || !rfb._supportsContinuousUpdates ||
+      Math.abs(rfb._fbWidth - frame.displayWidth) > 1 || Math.abs(rfb._fbHeight - frame.displayHeight) > 1) {
+    vncOnly = true;
+    return syncStream();
+  }
+  vncPixels(false);
+  cv.getContext("2d").drawImage(frame, 0, 0, cv.width, cv.height);
 }
 
 // tap the black surface to reconnect after a disconnect
@@ -938,7 +1108,15 @@ function toggleKbd() {
   if (document.activeElement === kbdEl) kbdEl.blur(); else kbdEl.focus();
 }
 kbdBtn.addEventListener("click", toggleKbd);
-kbdFab.addEventListener("click", toggleKbd); // focus() stays inside the tap gesture, as iOS requires
+// Mini PC: ⌨ keyboard. Mac/PC: show/hide the key + text bar over the frame
+// and raise the keyboard on its text field in the same tap.
+kbdFab.addEventListener("click", function () {
+  if (target === "minipc") return toggleKbd(); // focus() stays inside the tap gesture, as iOS requires
+  var open = document.body.classList.toggle("bar-open");
+  kbdFab.classList.toggle("on", open);
+  if (open) textEl.focus(); else textEl.blur();
+  fitView(); positionCursor(); // #wrap height changed
+});
 kbdEl.addEventListener("focus", function () {
   kbdBtn.classList.add("on");
   kbdFab.classList.add("on");
@@ -996,6 +1174,7 @@ function pollStatus() {
         return res.json().then(function (s) {
           state[t] = s;
           if (t === "windows" && s.online) pcSleeping = false; // back up, safe to poll frames again
+          syncStream(); // no-op unless the PC just came back
         });
       })
       .then(refreshBanner)
@@ -1003,22 +1182,34 @@ function pollStatus() {
   });
 }
 
-// Mini PC landscape is full screen (CSS above); tell the iOS app so it hides
-// the status bar + its Done bar too. Outside the app there is no handler.
-var landscapeMq = window.matchMedia("(orientation: landscape)");
-function syncFullscreen() {
-  var fs = target === "minipc" && landscapeMq.matches;
-  try { window.webkit.messageHandlers.screenFullscreen.postMessage(fs); } catch (e) {}
+// Landscape is full screen on every target (CSS above); tell the iOS app so it
+// hides the status bar + its Done bar too. Outside the app there is no handler.
+// Device orientation, not viewport shape (see the CSS note on body.landscape).
+function isLandscape() {
+  if (screen.orientation && screen.orientation.type) return screen.orientation.type.indexOf("landscape") === 0;
+  if (typeof window.orientation === "number") return Math.abs(window.orientation) === 90; // older iOS
+  return screen.width > screen.height;
 }
-landscapeMq.addEventListener("change", syncFullscreen);
+function syncFullscreen() {
+  var fs = isLandscape();
+  document.body.classList.toggle("landscape", fs);
+  try { window.webkit.messageHandlers.screenFullscreen.postMessage(fs); } catch (e) {}
+  fitView(); positionCursor();
+}
+if (screen.orientation && screen.orientation.addEventListener)
+  screen.orientation.addEventListener("change", syncFullscreen);
+window.addEventListener("orientationchange", syncFullscreen);
 
 // show/hide the right surface for the current target: JPEG canvas for
 // mac/windows, the noVNC container for minipc. The cursor overlay div moves
 // between them so cursor mode works over both.
 function showTargetUI() {
   var minipc = target === "minipc";
-  document.body.classList.toggle("minipc", minipc); // scopes the landscape full-screen CSS
+  document.body.classList.toggle("minipc", minipc); // picks the landscape corner button's job
   syncFullscreen();
+  kbdFab.setAttribute("aria-label", minipc ? "Toggle keyboard" : "Show controls");
+  kbdFab.classList.toggle("on", minipc ? document.activeElement === kbdEl
+    : document.body.classList.contains("bar-open"));
   cursorWrap.style.display = minipc ? "none" : "";
   vncEl.hidden = !minipc;
   hintEl.hidden = !minipc;
@@ -1039,12 +1230,14 @@ function setTarget(t) {
   }
   target = t;
   etag = null; // frames are per-target; force a full 200 pull
+  view = { z: 1, x: 0, y: 0 }; // zoom is per-target too
   showTargetUI();
   applyCursorMode(cursorMode); // retarget the overlay class
   renderSeg();
   pollStatus();
   if (t === "minipc") connectVnc();
   else { syncCursorToFrame(); pullFrame(); }
+  syncStream();
 }
 
 document.querySelectorAll("#seg button").forEach(function (b) {
@@ -1057,6 +1250,7 @@ renderSeg();
 pollStatus();
 setInterval(pollStatus, 10000);
 frameLoop();
+syncStream();
 </script>
 </body>
 </html>

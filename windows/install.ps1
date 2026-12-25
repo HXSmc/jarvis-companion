@@ -53,6 +53,16 @@ Write-Host "Installing agent code (pip install -e .) ..."
 & $VenvPython -m pip install --quiet -e $BundleRoot
 if ($LASTEXITCODE -ne 0) { throw "pip install -e . failed" }
 
+# --- 3b. ffmpeg for the live screen stream (optional; checked, never installed here) ---
+$Ffmpeg = $env:JARVIS_FFMPEG
+if (-not $Ffmpeg) { $Ffmpeg = Join-Path $env:LOCALAPPDATA "Microsoft\WinGet\Links\ffmpeg.exe" }
+if (-not (Test-Path -LiteralPath $Ffmpeg -PathType Leaf)) {
+    Write-Host "ffmpeg not found: the PC screen will use JPEG frames. For live video, run:"
+    Write-Host "  winget install -e --id BtbN.FFmpeg.LGPL.9.0 --scope user"
+} elseif (-not (& $Ffmpeg -hide_banner -encoders | Select-String -SimpleMatch "h264_nvenc" -Quiet)) {
+    Write-Host "$Ffmpeg has no h264_nvenc encoder: the PC screen will use JPEG frames."
+}
+
 # --- 4. config files (prompt only when missing; never echoed) --------------
 New-Item -ItemType Directory -Force $ConfigDir | Out-Null
 if (Test-Path $GatewayUrlFile) {

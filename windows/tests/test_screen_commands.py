@@ -26,13 +26,18 @@ class _FakeImage:
         self.thumbnail_target = None
         self.saved = None
 
-    def thumbnail(self, target):
+    def thumbnail(self, target, resample=None):
         self.thumbnail_target = target
         tw = min(self.width, target[0])
         self.height = int(self.height * tw / self.width)
         self.width = tw
 
-    def save(self, buf, format, quality):
+    def crop(self, box):
+        self.cropped = box
+        self.width, self.height = box[2] - box[0], box[3] - box[1]
+        return self
+
+    def save(self, buf, format, quality, subsampling=None):
         self.saved = (format, quality)
         buf.write(b"fake-jpeg")
 
@@ -41,6 +46,7 @@ def test_screen_frame_returns_base64_and_dims(monkeypatch):
     img = _FakeImage(3840, 2160)
     fake_pil = types.ModuleType("PIL")
     fake_pil.ImageGrab = types.SimpleNamespace(grab=lambda: img)
+    fake_pil.Image = types.SimpleNamespace(LANCZOS=1)
     monkeypatch.setitem(sys.modules, "PIL", fake_pil)  # Pillow is win32-only, absent on the Mac
     ok, data = commands.run_command("screen_frame", {"w": 1170, "q": 55})
     assert ok is True
@@ -49,6 +55,25 @@ def test_screen_frame_returns_base64_and_dims(monkeypatch):
     assert data["jpeg"] == base64.b64encode(b"fake-jpeg").decode()
     assert data["w"] == 1170
     assert data["h"] == 658  # 2160 * 1170/3840, aspect kept
+    assert "crop" not in data
+
+
+def test_screen_frame_crops_the_zoomed_region_at_native_pixels(monkeypatch):
+    img = _FakeImage(3840, 2160)
+    fake_pil = types.ModuleType("PIL")
+    fake_pil.ImageGrab = types.SimpleNamespace(grab=lambda: img)
+    fake_pil.Image = types.SimpleNamespace(LANCZOS=1)
+    monkeypatch.setitem(sys.modules, "PIL", fake_pil)
+    ok, data = commands.run_command("screen_frame", {"w": 1170, "q": 70, "crop": [0.5, 0.25, 0.25, 0.25]})
+    assert ok is True
+    assert img.cropped == (1920, 540, 2880, 1080)
+    assert (data["w"], data["h"]) == (960, 540)  # 960 px region < 1170: never upscaled
+    assert data["crop"] == [1920, 540, 2880, 1080]
+
+
+def test_crop_box_rejects_malformed_or_off_screen():
+    for bad in (None, "x", [0, 0, 1], [0.9, 0, 0.25, 0.25], [0, 0, 0, 0.5], [-0.1, 0, 0.5, 0.5]):
+        assert commands._crop_box(bad, 100, 100) is None
 
 
 def test_screen_input_builds_scaled_wheel_unicode_and_mod_structs(monkeypatch):

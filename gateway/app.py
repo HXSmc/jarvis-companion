@@ -62,7 +62,7 @@ async def health() -> dict[str, bool]:
     return {"ok": True}
 
 
-from gateway import agents, cards, central, desktop, devices, hwmode, inbox, notify, overlay, overlay_log, quick, repos, screen, vnc, wake
+from gateway import agents, cards, central, desktop, devices, hwmode, inbox, notify, overlay, overlay_log, quick, repos, screen, stream, vnc, wake
 from gateway.flows import flight, signin
 from gateway.siri import router as siri_router
 from gateway.ws import router as ws_router
@@ -92,6 +92,7 @@ app.add_middleware(desktop.DesktopAuth)  # desktop cookie -> ios_token, phone-ap
 if os.environ.get("SCREEN_CONTROL", "1") != "0":
     app.include_router(vnc.router)  # Mini PC VNC routes (/screen/minipc/novnc/*, /screen/minipc/ws); same SCREEN_CONTROL kill switch as screen.router.
     app.include_router(screen.router)
+    app.include_router(stream.router)  # /screen/{target}/stream: H.264 video; off unless SCREEN_STREAM_TARGETS lists the target
 
 
 if __name__ == "__main__":

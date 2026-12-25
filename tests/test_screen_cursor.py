@@ -235,3 +235,36 @@ def test_direct_mode_markup_unchanged(gateway_server):
             assert "touch-action: manipulation" in body
 
     asyncio.run(run())
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not on PATH")
+def test_zoom_view_math():
+    """Mac/PC pinch zoom: the pinched point stays under the fingers, the view
+    stays on the screen, pinching back out snaps to 1x, pan follows the finger."""
+    script = f"""
+    const c = require({json.dumps(str(CURSOR_JS))});
+    const near = (a, b) => Math.abs(a - b) < 1e-9;
+    // 2x pinch centred on the box: the box centre still shows the screen centre
+    let v = c.pinchView({{z:1,x:0,y:0}}, {{x:0.5,y:0.5}}, {{x:0.5,y:0.5}}, 2);
+    if (!(v.z === 2 && near(v.x, 0.25) && near(v.y, 0.25))) throw "centre " + JSON.stringify(v);
+    const f = c.viewToScreen(v, 0.5, 0.5);
+    if (!(near(f.x, 0.5) && near(f.y, 0.5))) throw "focal " + JSON.stringify(f);
+    // pinch at the top-left corner can't pull the view off the screen
+    v = c.pinchView({{z:1,x:0,y:0}}, {{x:0,y:0}}, {{x:0.9,y:0.9}}, 3);
+    if (!(v.x === 0 && v.y === 0)) throw "clamp " + JSON.stringify(v);
+    // capped at VIEW_ZOOM_MAX; a slight pinch back out ends the zoom
+    if (c.pinchView({{z:1,x:0,y:0}}, {{x:0.5,y:0.5}}, {{x:0.5,y:0.5}}, 50).z !== c.VIEW_ZOOM_MAX) throw "max";
+    v = c.clampView({{z:1.03,x:0.1,y:0.1}});
+    if (!(v.z === 1 && v.x === 0 && v.y === 0)) throw "snap";
+    // finger moves right by 10% of the box at 2x: the view moves left by 5% of the screen
+    v = c.panView({{z:2,x:0.25,y:0.25}}, 0.1, 0);
+    if (!(near(v.x, 0.2) && near(v.y, 0.25))) throw "pan " + JSON.stringify(v);
+    // pan stops at the right edge
+    if (!near(c.panView({{z:2,x:0.25,y:0}}, -5, 0).x, 0.5)) throw "edge";
+    // transform: a frame drawn for the 1x view shown as 2x centred
+    const t = c.viewTransform({{z:1,x:0,y:0}}, {{z:2,x:0.25,y:0.25}}, 400, 300);
+    if (t !== "translate(-200px,-150px) scale(2)") throw "transform " + t;
+    console.log("ok");
+    """
+    out = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+    assert out.returncode == 0 and out.stdout.strip() == "ok", out.stderr or out.stdout

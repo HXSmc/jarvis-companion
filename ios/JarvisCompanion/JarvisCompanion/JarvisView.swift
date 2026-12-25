@@ -26,7 +26,7 @@ struct HeldEval {
 /// screenshot it back.
 final class WebController: NSObject, ObservableObject, WKNavigationDelegate, WKScriptMessageHandler {
     var webView: WKWebView?
-    /// /screen posts `screenFullscreen` (true = Mini PC target in landscape);
+    /// /screen posts `screenFullscreen` (true = any target in landscape);
     /// PushedPageView hides the status bar + Done bar while it is set.
     @Published var screenFullscreen = false
     /// Set by the app from scenePhase; backgrounded commands fail fast instead

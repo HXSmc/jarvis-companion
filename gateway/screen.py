@@ -25,12 +25,13 @@ import secrets
 import subprocess
 import sys
 import time
+import urllib.parse
 import uuid
 from pathlib import Path
-from typing import Literal
+from typing import Collection, Literal
 
 import httpx
-from fastapi import APIRouter, HTTPException, Query, Request, Response
+from fastapi import APIRouter, HTTPException, Query, Request, Response, WebSocket
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field, model_validator
 from starlette.concurrency import run_in_threadpool
@@ -50,6 +51,7 @@ MINIPC_VNC_DETAIL = "minipc target uses the VNC websocket"
 
 SCREEN_HTML = Path(__file__).resolve().parent / "static" / "screen.html"
 CURSOR_JS = SCREEN_HTML.parent / "cursor.js"
+STREAM_JS = SCREEN_HTML.parent / "stream.js"
 
 NOT_AUTHENTICATED = "not authenticated"
 SHARED_TOKEN_DETAIL = "shared token not valid for screen"
@@ -128,6 +130,35 @@ def _require(request: Request) -> str:
     if kind is None:
         raise HTTPException(status_code=401, detail=NOT_AUTHENTICATED)
     return kind
+
+
+async def ws_authorized(ws: WebSocket, extra_origins: Collection[str] = ()) -> bool:
+    """The rule for every /screen WebSocket, checked before accept().
+
+    A WebSocket carries .cookies/.headers like a Request, so _authorized serves
+    both. Cross-site WebSocket hijack guard: a cookie-authenticated connection
+    must prove same-origin (Origin netloc == the Host we serve, or the
+    tailscale serve base from _public_base) or come from an exact member of
+    extra_origins. Bearer connections are the iOS app: no Origin, no check.
+    """
+    kind = _authorized(ws)
+    if kind != "cookie":
+        return kind == "bearer"
+    origin = ws.headers.get("origin")
+    if not origin:
+        return False
+    if origin in extra_origins:
+        return True
+    allowed = {ws.headers.get("host", ""), urllib.parse.urlsplit(await _public_base()).netloc}
+    return urllib.parse.urlsplit(origin).netloc in allowed
+
+
+def set_session_cookie(response: Response) -> None:
+    response.set_cookie(
+        SESSION_COOKIE, _mint_session(),
+        max_age=SESSION_TTL_S, httponly=True, secure=True,
+        samesite="strict", path="/screen",
+    )
 
 
 _insecure_mac_url_logged = False
@@ -314,18 +345,15 @@ async def screen_page(request: Request, boot: str | None = Query(default=None)) 
             kind = "boot"
     if kind is None:
         kind = _require(request)
-    # Serve-time inline: cursor.js is spliced into the page's placeholder
-    # script tag — one request, no extra route, no separate cacheable fetch.
+    # Serve-time inline: cursor.js and stream.js are spliced into the page's placeholder
+    # script tags — one request, no extra route, no separate cacheable fetch.
     # frame-ancestors 'self': only the desktop page may frame it (ts.net is a
     # public suffix, so a tailnet sibling counts as same-site for cookies).
-    response = HTMLResponse(SCREEN_HTML.read_text().replace("/*CURSOR_JS*/", CURSOR_JS.read_text()),
+    page = SCREEN_HTML.read_text().replace("/*CURSOR_JS*/", CURSOR_JS.read_text())
+    response = HTMLResponse(page.replace("/*STREAM_JS*/", STREAM_JS.read_text()),
                             headers={"Content-Security-Policy": "frame-ancestors 'self'"})
     if kind in ("bearer", "boot"):
-        response.set_cookie(
-            SESSION_COOKIE, _mint_session(),
-            max_age=SESSION_TTL_S, httponly=True, secure=True,
-            samesite="strict", path="/screen",
-        )
+        set_session_cookie(response)
     return response
 
 
@@ -422,36 +450,67 @@ async def screen_frame(
     target: Target,
     w: int = Query(default=1170, ge=320, le=1600),
     q: int = Query(default=55, ge=20, le=90),
+    z: float = Query(default=1.0, ge=1.0, le=8.0),
+    x: float = Query(default=0.0, ge=0.0, le=1.0),
+    y: float = Query(default=0.0, ge=0.0, le=1.0),
 ) -> Response:
+    """One JPEG of the screen, `w` px wide. z > 1 = pinch zoom: only the
+    region (x, y, 1/z, 1/z) (normalized, clamped onto the screen) is captured,
+    so a zoomed view gets real pixels instead of an upscaled thumbnail. The
+    reply's X-Crop header names the region it actually holds; no header =
+    the whole screen (an older Mac gateway or agent that ignores the crop)."""
     _require(request)
     if target == "minipc":
         raise HTTPException(status_code=404, detail=MINIPC_VNC_DETAIL)
+    crop = _crop(z, x, y)
     if target == "mac" and _mac_gateway():
         # The Mac computes the ETag; pass If-None-Match through so 304s survive.
         inm = request.headers.get("if-none-match")
+        params = {"w": w, "q": q}
+        if crop:
+            params.update(z=z, x=crop[0], y=crop[1])
         async with _frame_locks[target]:
             resp = await _mac_forward(
-                "GET", "frame", params={"w": w, "q": q},
+                "GET", "frame", params=params,
                 headers={"If-None-Match": inm} if inm else {},
             )
-        etag_headers = {"ETag": resp.headers["etag"]} if "etag" in resp.headers else {}
+        out_headers = {k: resp.headers[k.lower()] for k in ("ETag", "X-Crop") if k.lower() in resp.headers}
         if resp.status_code == 304:
-            return Response(status_code=304, headers=etag_headers)
-        return Response(content=resp.content, media_type="image/jpeg", headers=etag_headers)
+            return Response(status_code=304, headers=out_headers)
+        return Response(content=resp.content, media_type="image/jpeg", headers=out_headers)
     async with _frame_locks[target]:
         if target == "mac":
             driver = _local_mac_driver()
-            jpeg, _, _ = await run_in_threadpool(driver.capture_jpeg, w, q)
+            if crop:
+                jpeg, _, _ = await run_in_threadpool(driver.capture_jpeg, w, q, crop)
+            else:
+                jpeg, _, _ = await run_in_threadpool(driver.capture_jpeg, w, q)
+            cropped = crop is not None
         else:
             _windows_online()
-            reply = await agent_roundtrip(voice_router.request_envelope("screen_frame", {"w": w, "q": q}))
+            args = {"w": w, "q": q}
+            if crop:
+                args["crop"] = list(crop)
+            reply = await agent_roundtrip(voice_router.request_envelope("screen_frame", args))
             if not reply.get("ok"):
                 raise HTTPException(status_code=503, detail=str(reply.get("data") or PC_OFFLINE_DETAIL))
             jpeg = base64.b64decode(reply["data"]["jpeg"])
+            cropped = crop is not None and reply["data"].get("crop") is not None  # an older agent ignores it
     etag = hashlib.sha1(jpeg).hexdigest()
+    headers = {"ETag": etag}
+    if cropped:
+        headers["X-Crop"] = "%.6f,%.6f,%.6f" % (crop[0], crop[1], z)
     if request.headers.get("if-none-match", "").strip().strip('"') == etag:
-        return Response(status_code=304, headers={"ETag": etag})
-    return Response(content=jpeg, media_type="image/jpeg", headers={"ETag": etag})
+        return Response(status_code=304, headers=headers)
+    return Response(content=jpeg, media_type="image/jpeg", headers=headers)
+
+
+def _crop(z: float, x: float, y: float) -> tuple[float, float, float, float] | None:
+    """Zoom region (x, y, w, h), normalized and kept on the screen; None = whole screen."""
+    if z <= 1.0:
+        return None
+    side = 1.0 / z
+    return (min(x, 1.0 - side), min(y, 1.0 - side), side, side)
 
 
 def _refusal_detail(exc) -> dict:

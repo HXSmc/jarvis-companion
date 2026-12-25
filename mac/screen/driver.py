@@ -84,6 +84,9 @@ CG.CGDisplayIsAsleep.argtypes = [ctypes.c_uint32]
 CG.CGPreflightScreenCaptureAccess.restype = ctypes.c_bool
 CG.CGDisplayCreateImage.restype = ctypes.c_void_p
 CG.CGDisplayCreateImage.argtypes = [ctypes.c_uint32]
+CG.CGDisplayCreateImageForRect.restype = ctypes.c_void_p
+CG.CGDisplayCreateImageForRect.argtypes = [ctypes.c_uint32, CGRect]
+CG.CGContextSetInterpolationQuality.argtypes = [ctypes.c_void_p, ctypes.c_int32]
 CG.CGImageGetWidth.restype = ctypes.c_size_t
 CG.CGImageGetWidth.argtypes = [ctypes.c_void_p]
 CG.CGImageGetHeight.restype = ctypes.c_size_t
@@ -155,6 +158,7 @@ kCGEventLeftMouseDragged = 6
 kCGMouseEventClickState = 1  # dblclick sets this field to 2
 kCGScrollEventUnitLine = 1
 kCGImageAlphaPremultipliedLast = 1
+kCGInterpolationHigh = 3  # Lanczos-class downscale: thin text stays legible
 kCFNumberDoubleType = 6
 kCGEventSourceStatePrivate = -1
 # Click cadence: pointer settle after the move, then button hold.
@@ -287,45 +291,58 @@ def _jpeg_bytes(img, q: int) -> tuple[bytes, int, int]:
         CF.CFRelease(data)  # bytes copied out via string_at above first
 
 
-# (w, q, sha1 of the scaled bitmap, (jpeg, w, h)) of the last capture; under _LOCK.
+# (w, q, crop, sha1 of the scaled bitmap, (jpeg, w, h)) of the last capture; under _LOCK.
 _last_frame = None
 
 
-def capture_jpeg(w: int, q: int) -> tuple[bytes, int, int]:
+def capture_jpeg(w: int, q: int, crop=None) -> tuple[bytes, int, int]:
     """Main display -> downscaled JPEG (bytes, out_w, out_h). Pixel space
     throughout (downscale via CGBitmapContext); wakes a sleeping display
     first so the frame isn't the black one. An unchanged scaled bitmap at the
-    same (w, q) returns the previous JPEG without re-encoding."""
+    same (w, q, crop) returns the previous JPEG without re-encoding.
+
+    crop = (x, y, w, h) normalized: capture only that region (pinch zoom), at
+    most at its native pixel width — upscaling would only cost bytes."""
     global _last_frame
     if display_asleep():
         subprocess.run(["caffeinate", "-u", "-t", "2"])
     with _LOCK:
-        img = CG.CGDisplayCreateImage(CG.CGMainDisplayID())
+        display = CG.CGMainDisplayID()
+        if crop:
+            b = _main_bounds()  # points; the image comes back in pixels
+            cx, cy, cw, ch = crop
+            img = CG.CGDisplayCreateImageForRect(display, CGRect(
+                CGPoint(b.origin.x + cx * b.size.x, b.origin.y + cy * b.size.y),
+                CGPoint(cw * b.size.x, ch * b.size.y)))
+        else:
+            img = CG.CGDisplayCreateImage(display)
         if not img:
             raise OSError("CGDisplayCreateImage returned NULL "
                           "(screen recording permission?)")
         src_w = CG.CGImageGetWidth(img)
         src_h = CG.CGImageGetHeight(img)
-        out_w = max(1, int(w))
+        out_w = max(1, min(int(w), src_w) if crop else int(w))
         out_h = max(1, round(src_h * out_w / src_w))
         cs = CG.CGColorSpaceCreateDeviceRGB()
         ctx = CG.CGBitmapContextCreate(None, out_w, out_h, 8, out_w * 4, cs,
                                        kCGImageAlphaPremultipliedLast)
         if not ctx:
             raise OSError("CGBitmapContextCreate failed")
+        CG.CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh)
         CG.CGContextDrawImage(
             ctx, CGRect(CGPoint(0, 0), CGPoint(out_w, out_h)), img)
         digest = hashlib.sha1(ctypes.string_at(
             CG.CGBitmapContextGetData(ctx), out_h * out_w * 4)).digest()
-        if _last_frame and _last_frame[:3] == (w, q, digest):
-            frame = _last_frame[3]
+        key = (w, q, tuple(crop) if crop else None, digest)
+        if _last_frame and _last_frame[:4] == key:
+            frame = _last_frame[4]
         else:
             scaled = CG.CGBitmapContextCreateImage(ctx)
             if not scaled:
                 raise OSError("CGBitmapContextCreateImage failed")
             frame = _jpeg_bytes(scaled, q)
             CF.CFRelease(scaled)
-            _last_frame = (w, q, digest, frame)
+            _last_frame = (*key, frame)
         CF.CFRelease(ctx)
         CF.CFRelease(cs)
         CF.CFRelease(img)

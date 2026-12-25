@@ -42,10 +42,10 @@ def test_refuses_none_and_empty_command_names():
     assert commands.run_command("") == (False, "refused")
 
 
-def test_allowlist_is_exactly_the_eleven_commands():
+def test_allowlist_is_exactly_the_twelve_commands():
     assert commands.ALLOWED == (
         "specs", "uptime", "disk", "processes", "wake", "sleep", "list_dir",
-        "screen_frame", "screen_input", "open", "diag_power",
+        "screen_frame", "screen_input", "open", "diag_power", "stream_start",
     )
     assert set(commands._HANDLERS) == set(commands.ALLOWED)
 
