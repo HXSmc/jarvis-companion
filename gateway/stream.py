@@ -74,6 +74,9 @@ MIN_BITRATE = 300_000
 MAX_BITRATE = 4_000_000
 
 MAC_HELPER = Path.home() / ".jarvis" / "bin" / "jarvis-screen-stream"
+FFMPEG_HELPER = Path(__file__).resolve().parent.parent / "common" / "ffmpeg_h264.py"
+FFMPEG = "/usr/bin/ffmpeg"
+RENDER_NODE = "/dev/dri/renderD128"
 
 STREAM_OFF_DETAIL = "stream not enabled"
 TICKET_REFUSED_DETAIL = "ticket refused"
@@ -89,7 +92,22 @@ def helper_cmd(target: str) -> list[str] | None:
     """Capture helper argv for a target, or None when this gateway cannot stream it."""
     if target == "mac" and sys.platform == "darwin" and MAC_HELPER.is_file():
         return [str(MAC_HELPER), "--bitrate", str(START_BITRATE)]
+    # The gateway unit needs SupplementaryGroups=render to open the render node.
+    if target == "minipc" and os.path.isfile(FFMPEG) and os.access(RENDER_NODE, os.R_OK | os.W_OK):
+        return [sys.executable, str(FFMPEG_HELPER), "--", *_x11_argv(os.environ.get("SCREEN_STREAM_DISPLAY") or ":1")]
     return None
+
+
+def _x11_argv(display: str) -> list[str]:
+    """Hardware encode of an X display at its own size; noVNC draws the pointer itself."""
+    return [
+        FFMPEG, "-hide_banner", "-loglevel", "error", "-nostdin", "-vaapi_device", RENDER_NODE,
+        "-f", "x11grab", "-draw_mouse", "0", "-framerate", "30", "-i", display,
+        "-vf", "scale=out_color_matrix=bt709:out_range=tv,format=nv12,hwupload",
+        "-c:v", "h264_vaapi", "-async_depth", "1", "-bf", "0", "-g", "30", "-b:v", "6M",
+        "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
+        "-f", "flv", "-flush_packets", "1", "pipe:1",
+    ]
 
 
 # --- one-time tickets and the Mac sign-in --------------------------------------

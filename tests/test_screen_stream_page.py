@@ -81,7 +81,29 @@ function boot(opts = {}) {
     }
   }
   const store = () => { const m = {}; return { getItem: k => m[k] ?? null, setItem(k, v) { m[k] = v; } }; };
+  // noVNC 1.3.0 as far as the page touches it; `log` = what would go to the VNC server
+  class FakeRFB {
+    constructor(host, url) {
+      Object.assign(this, { url, on: {}, log: [], _fbWidth: VIDEO_W, _fbHeight: VIDEO_H,
+        _supportsContinuousUpdates: !env.noContinuous, _enabledContinuousUpdates: !env.noContinuous });
+      this._sock = this; env.rfb = this;
+      this.canvas = { ...el("vnc-canvas"), width: VIDEO_W, height: VIDEO_H, parentElement: el("vnc-screen"),
+        getContext: () => ({ drawImage: (img, x, y, w, h) => { env.vncDrawn = { img, w, h }; } }) };
+      el("vnc").querySelector = s => s === "canvas" && env.rfb === this ? this.canvas : null;
+    }
+    addEventListener(t, f) { this.on[t] = f; }
+    _updateContinuousUpdates() { this.log.push(["updates", "on"]); }
+    sendKey(sym) { this.log.push(["key", sym]); }
+    disconnect() { this.on.disconnect(); }
+  }
+  FakeRFB.messages = {
+    enableContinuousUpdates: (sock, on, ...r) => sock.log.push(["updates", on ? "on" : "off", ...r]),
+    fbUpdateRequest: (sock, incremental, ...r) => sock.log.push(["request", incremental, ...r]),
+    pointerEvent: (sock, x, y, mask) => sock.log.push(["pointer", x, y, mask]),
+  };
   const page = {
+    fakeImport: async url => url.includes("rfb.js") ? { default: FakeRFB }
+      : url.includes("keysymdef") ? { default: { lookup: c => c }, keysyms: { lookup: c => c } } : { default: { XK_Return: 13 } },
     console: { info() {}, error: console.error }, URLSearchParams, Promise, setImmediate, DataView, Uint8Array,
     setTimeout: timer(false), setInterval: timer(true), clearTimeout: clear, clearInterval: clear,
     WebSocket: FakeSocket, VideoDecoder: env.noWebCodecs ? undefined : FakeDecoder,
@@ -130,13 +152,15 @@ function boot(opts = {}) {
     async pick(t) { el("seg-" + t).on.click(); await flush(); },
     // connected, first video frame drawn
     async play() { await flush(); await env.ws.open(); await env.ws.video(); assert.ok(env.drawn.video, "no video drawn"); },
+    // the Mini PC: noVNC up, its stream open
+    async vnc() { await flush(); env.rfb.on.connect(); await flush(); if (env.ws) await env.ws.open(); },
     // 0 = the JPEG loop rests, a few per second = it runs
     async pullsIn(ms) { const n = env.pulls(); await env.advance(ms); return env.pulls() - n; },
   });
   vm.createContext(page);
   page.Date = vm.runInContext("Date", page);
   page.Date.now = () => now;
-  for (const src of JSON.parse(fs.readFileSync(0, "utf8"))) vm.runInContext(src, page);
+  for (const src of JSON.parse(fs.readFileSync(0, "utf8"))) vm.runInContext(src.replaceAll("import(", "fakeImport("), page);
   return env;
 }
 """
@@ -432,4 +456,89 @@ def test_hidden_or_expired_session_closes_the_stream_for_good():
     const n = e.sockets.length;
     await e.advance(120000);
     assert.equal(e.sockets.length, n);
+    """)
+
+
+def test_vnc_pixels_stop_once_with_video_and_come_back_on_fallback():
+    _js("""
+    const e = boot({ target: "minipc" }); await flush();
+    assert.equal(e.sockets.length, 0, "no stream before noVNC is up");
+    await e.vnc();
+    assert.equal(e.ws.url, "wss://box.test/screen/minipc/stream");
+    assert.deepEqual(e.rfb.log, []);
+    for (let i = 0; i < 4; i++) await e.ws.video(i === 0);
+    assert.deepEqual(e.rfb.log, [["updates", "off", 0, 0, 0, 0]]);
+    assert.ok(e.vncDrawn.img.video); assert.deepEqual([e.vncDrawn.w, e.vncDrawn.h], [1440, 900]);
+    assert.ok(!e.drawn, "the JPEG canvas is not touched"); assert.equal(e.pulls(), 0);
+    assert.ok(e.frames.every(f => f.closed === 1));
+    e.rfb._enabledContinuousUpdates = false;      // what noVNC does when the server confirms
+    e.rfb.log.length = 0;
+    await e.ws.drop(4006);
+    assert.deepEqual(e.rfb.log, [["updates", "on"], ["request", false, 0, 0, 1440, 900]]);
+    assert.equal(e.rfb._enabledContinuousUpdates, true);
+    await e.advance(30000);                       // the retry goes the same way again
+    await e.ws.open(); await e.ws.video();
+    assert.deepEqual(e.rfb.log.pop(), ["updates", "off", 0, 0, 0, 0]);
+    """)
+
+
+@pytest.mark.parametrize("options, size", [("noContinuous: true", ""), ("", ", 1440, 1080"), ("", ", 720, 450")])
+def test_vnc_keeps_its_own_pixels_when_the_video_does_not_fit(options, size):
+    _js(f"""
+    const e = boot({{ target: "minipc", {options} }}); await e.vnc();
+    await e.ws.video(true{size});
+    assert.deepEqual(e.rfb.log, []); assert.ok(!e.vncDrawn);
+    assert.equal(e.live().length, 0);
+    const n = e.sockets.length;
+    await e.advance(400000);
+    assert.equal(e.sockets.length, n, "no retry in this noVNC session");
+    assert.ok(e.frames.every(f => f.closed === 1));
+    """)
+
+
+def test_vnc_resolution_change_during_video_goes_back_to_vnc_pixels():
+    _js("""
+    const e = boot({ target: "minipc" }); await e.vnc(); await e.ws.video();
+    e.rfb._fbWidth = 1280; e.rfb._fbHeight = 800; e.rfb.log.length = 0;
+    await e.ws.video(false);
+    assert.deepEqual(e.rfb.log, [["updates", "on"], ["request", false, 0, 0, 1280, 800]]);
+    assert.equal(e.live().length, 0);
+    """)
+
+
+def test_vnc_input_still_uses_the_rfb_socket_during_video():
+    _js("""
+    const e = boot({ target: "minipc" }); await e.vnc(); await e.ws.video();
+    e.rfb.log.length = 0;
+    await e.page.sendEvents([{ type: "tap", x: 0.5, y: 0.5 }, { type: "text", text: "a" }]);
+    assert.deepEqual(e.rfb.log, [["pointer", 720, 450, 1], ["pointer", 720, 450, 0], ["key", 97]]);
+    assert.ok(!e.fetches.some(f => f.url.endsWith("/input")));
+    assert.equal(e.live().length, 1);
+    """)
+
+
+def test_vnc_hidden_page_closes_the_stream_and_returning_reopens_it():
+    _js("""
+    const e = boot({ target: "minipc" }); await e.vnc(); await e.ws.video();
+    await e.hide(true);
+    assert.equal(e.live().length, 0);
+    await e.hide(false); await e.vnc(); await e.ws.video();
+    assert.equal(e.live().length, 1);
+    e.listeners.pagehide(); await flush();
+    assert.equal(e.live().length, 0);
+    """)
+
+
+def test_vnc_disconnect_and_target_switch_close_the_stream():
+    _js("""
+    const e = boot({ target: "minipc" }); await e.vnc(); await e.ws.video();
+    e.rfb.on.disconnect(); await flush();
+    assert.equal(e.live().length, 0);
+    await e.advance(3000); await e.vnc(); await e.ws.video(); // auto-reconnect
+    assert.equal(e.live().length, 1);
+    await e.pick("mac");
+    assert.ok(e.live().every(s => /mac/.test(s.url)));
+    assert.ok(await e.pullsIn(2500) >= 3);
+    await e.ws.open(); await e.ws.video();
+    assert.ok(e.drawn.video);
     """)

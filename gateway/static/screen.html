@@ -331,6 +331,7 @@ function kickFrame() {
 // --- live video (stream.js) --------------------------------------------------
 // H.264 for Mac and PC, drawn into the same canvas. JPEG pulls run until a video
 // frame is on screen and start again the moment the stream drops or pauses.
+// The Mini PC draws it into noVNC's canvas instead (drawVncVideo below).
 var videoOn = false;      // the canvas holds a video frame
 var videoW = 0;           // video width in px, 0 = no video
 var cropping = false;     // stream paused: zoomed in past the video's own pixels
@@ -346,6 +347,7 @@ function checkCrop() {
 
 var live = createStreamClient({
   onFrame: function (frame) {
+    if (target === "minipc") { drawVncVideo(frame); return frame.close(); }
     if (videoW !== frame.displayWidth) { videoW = frame.displayWidth; checkCrop(); }
     if (!cropping) {
       sizeCanvas(frame.displayWidth, frame.displayHeight);
@@ -356,11 +358,12 @@ var live = createStreamClient({
     }
     frame.close();
   },
-  onDown: function () { videoW = 0; cropping = false; backToJpeg(); }
+  onDown: function () { videoW = 0; cropping = false; vncPixels(true); backToJpeg(); }
 });
 
 function syncStream() {
-  if (stopped || document.hidden || target === "minipc" || (target === "windows" && pcSleeping)) live.stop();
+  if (stopped || document.hidden || (target === "windows" && pcSleeping) ||
+      (target === "minipc" && (!vncUp || vncOnly))) live.stop();
   else live.start(target);
 }
 
@@ -877,6 +880,8 @@ function connectVnc() {
     rfb.showDotCursor = true;
     rfb.addEventListener("connect", function () {
       vncUp = true;
+      vncOnly = false;
+      syncStream();
       vncRetried = false;
       // ponytail: pointerEvent is semi-private noVNC API — hide the Cursor
       // toggle if it ever disappears, so cursor mode can't half-work
@@ -895,6 +900,7 @@ function connectVnc() {
       if (rfb !== myRfb) return; // stale event from a superseded instance
       rfb = null;
       vncUp = false;
+      syncStream();
       renderSeg();
       vncCaption("disconnected — tap to retry");
       if (hiddenClose) { hiddenClose = false; return; } // page hid: no auto-retry fight
@@ -921,6 +927,35 @@ function connectVnc() {
       }, 3000);
     }
   });
+}
+
+// Live video over noVNC: its socket stays the input path, its pixels stop. The
+// frame goes into noVNC's own canvas, so scaling, pinch and touch mapping hold.
+// ponytail: _sock and the continuous-updates fields are private noVNC (hash-pinned
+// 1.3.0). With updates off TigerVNC sends nothing and noVNC asks for nothing.
+var vncVideo = false;     // noVNC's pixels are off, video draws its canvas
+var vncOnly = false;      // this RFB session cannot take the video
+
+function vncPixels(on) {
+  if (vncVideo !== on) return;
+  vncVideo = !on;
+  if (!rfb) return;       // a new session starts with its own pixels
+  if (!on) return RFB.messages.enableContinuousUpdates(rfb._sock, false, 0, 0, 0, 0);
+  rfb._enabledContinuousUpdates = true;
+  rfb._updateContinuousUpdates();
+  RFB.messages.fbUpdateRequest(rfb._sock, false, 0, 0, rfb._fbWidth, rfb._fbHeight);
+}
+
+function drawVncVideo(frame) {
+  var cv = vncCanvas();
+  // Same size, not only same shape: after a mode change the capture keeps its old area.
+  if (!cv || !rfb._supportsContinuousUpdates ||
+      Math.abs(rfb._fbWidth - frame.displayWidth) > 1 || Math.abs(rfb._fbHeight - frame.displayHeight) > 1) {
+    vncOnly = true;
+    return syncStream();
+  }
+  vncPixels(false);
+  cv.getContext("2d").drawImage(frame, 0, 0, cv.width, cv.height);
 }
 
 // tap the black surface to reconnect after a disconnect

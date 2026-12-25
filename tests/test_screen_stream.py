@@ -710,6 +710,38 @@ def test_windows_host_old_agent_4005_and_no_show_4006(helpers, gateway_server):
     _pc_quick(gateway_server, scenario)
 
 
+def test_windows_host_that_connects_for_a_refused_viewer_is_closed(helpers, gateway_server):
+    async def main():
+        async with gateway_server() as base:
+            def dial(path, headers):
+                return websockets.connect(f"ws://{base}{path}", **{WS_HEADERS_KWARG: dict(headers)})
+
+            async with dial("/ws?role=windows", AUTH_HEADER) as agent, dial("/screen/windows/stream", IOS_AUTH_HEADER) as viewer:
+                message = json.loads(await agent.recv())
+                stream_id = message["payload"]["args"]["id"]
+                async with dial("/screen/windows/stream/host", {**AUTH_HEADER, "X-Stream-Id": stream_id}) as pc:
+                    await agent.send(json.dumps({"id": message["id"], "ok": False, "data": "error"}))
+                    assert await _closed(viewer) == 4005
+                    assert await asyncio.wait_for(_closed(pc), 1) == 1000
+
+    asyncio.run(main())
+
+
+def test_minipc_helper_needs_the_render_node_and_only_encodes_in_hardware(monkeypatch, tmp_path):
+    monkeypatch.setattr(stream, "RENDER_NODE", str(tmp_path / "none"))
+    assert stream.helper_cmd("minipc") is None
+    for name in ("RENDER_NODE", "FFMPEG"):
+        (tmp_path / name).write_text("")
+        monkeypatch.setattr(stream, name, str(tmp_path / name))
+    monkeypatch.setenv("SCREEN_STREAM_DISPLAY", ":7")
+    argv = stream.helper_cmd("minipc")
+    assert argv[:4] == [sys.executable, str(stream.FFMPEG_HELPER), "--", str(tmp_path / "FFMPEG")]
+    assert stream.FFMPEG_HELPER.is_file()
+    assert argv[argv.index("-i") + 1] == ":7" and argv[argv.index("-c:v") + 1] == "h264_vaapi"
+    assert argv[argv.index("-draw_mouse") + 1] == "0"
+    assert stream.helper_cmd("windows") is None
+
+
 def test_windows_host_offline_pc_is_4006_and_the_shared_token_cannot_ask(helpers):
     assert _close_code("windows", IOS_AUTH_HEADER) == 4006
     assert "stream_start" not in agents.SHARED_CMD_ALLOWLIST
