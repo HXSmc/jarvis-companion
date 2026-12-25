@@ -10,6 +10,10 @@ ticket (POST /screen/mac/stream/ticket) and exchanges it on the Mac's own origin
 (POST /screen/mac/stream/session) for a normal screen_session cookie. A ticket
 never opens a socket.
 
+The PC's agent runs its own ffmpeg: `stream_start` hands it a one-time id, and it
+answers on WS /screen/windows/stream/host (shared bearer + that id) with the same
+frames a viewer gets.
+
 Helper stdout: <I len><B flags><d capture unix ms> little-endian + Annex-B
 access unit; len 0 = heartbeat. Helper stdin: JSON lines {"keyframe": true},
 {"pause": bool}, {"bitrate": bps}; EOF = exit. Viewer binary messages carry the
@@ -39,6 +43,8 @@ from fastapi import APIRouter, HTTPException, Request, Response, WebSocket, WebS
 from starlette.websockets import WebSocketState
 
 from gateway import screen
+from gateway.agents import agent_roundtrip
+from mac.voice import router as voice_router
 
 logger = logging.getLogger(__name__)
 # uvicorn only configures its own loggers: without a handler the session line never reaches the service log.
@@ -59,6 +65,7 @@ FIRST_KEY_S = 5.0
 HOST_SILENT_S = 5.0
 VIEWER_SILENT_S = 10.0
 STOP_S = 2.0
+HOST_CONNECT_S = 10.0  # stream_start sent -> the PC's socket is here
 GATE_INTERVAL_S = 0.015
 KEYFRAME_INTERVAL_S = 0.5
 
@@ -90,6 +97,7 @@ def helper_cmd(target: str) -> list[str] | None:
 TICKET_TTL_S = 15.0
 MAX_TICKETS = 16
 VIEWER_MAC = "viewer:mac"
+HOST_WINDOWS = "host:windows"
 
 _TICKET_RE = re.compile(r"[A-Za-z0-9_-]{43}")
 _ORIGIN_RE = re.compile(r"https://[A-Za-z0-9.-]+(:[0-9]{1,5})?")
@@ -308,16 +316,117 @@ class HelperHost:
             logger.warning("screen stream helper: %s", text)
 
 
+class AgentHost:
+    """The PC's ffmpeg, through the socket its agent opened back to us. It cannot be steered."""
+
+    def __init__(self, ws: WebSocket) -> None:
+        self._ws = ws
+        self.released = asyncio.Event()
+
+    @classmethod
+    async def start(cls) -> "AgentHost":
+        host_id = mint_ticket(HOST_WINDOWS)
+        waiting = _waiting_hosts[host_id] = asyncio.get_running_loop().create_future()
+        try:
+            async with asyncio.timeout(HOST_CONNECT_S):
+                reply = await agent_roundtrip(voice_router.request_envelope("stream_start", {"id": host_id}))
+                if not reply.get("ok"):  # no ffmpeg, or an agent without this command
+                    raise _Close(4005)
+                return await waiting
+        except BaseException as exc:
+            if waiting.done() and not waiting.cancelled():  # it connected, but nobody will read it
+                waiting.result().released.set()
+            waiting.cancel()
+            if isinstance(exc, (HTTPException, TimeoutError)):  # PC offline or no answer
+                raise _Close(4006) from None
+            raise
+        finally:
+            _waiting_hosts.pop(host_id, None)
+            _tickets.pop(host_id, None)
+
+    async def read(self) -> tuple[int, float, bytes]:
+        message = await self._ws.receive()
+        if message["type"] == "websocket.disconnect":
+            raise _Close(4005 if message.get("code") == 4005 else 4006)  # 4005: ffmpeg has no hardware encoder
+        frame = message.get("bytes")
+        if frame is None:
+            text = message.get("text") or ""
+            if len(text) > MAX_TEXT_CHARS:
+                raise _Close(1009)
+            if reply := _clock_reply(_parse(text)):
+                try:
+                    await _send(self._ws, reply)
+                except (_Close, WebSocketDisconnect):  # the PC went away, not the viewer
+                    raise _Close(4006) from None
+            return 0, 0.0, b""
+        if len(frame) > MAX_AU_BYTES + VIEWER_HEADER.size:
+            raise _Close(1009)
+        if len(frame) < VIEWER_HEADER.size:
+            return 0, 0.0, b""
+        flags, ts = VIEWER_HEADER.unpack_from(frame)
+        if not _number(ts, 1e15):
+            raise _Close(4006)
+        return flags & FLAG_KEY, ts, frame[VIEWER_HEADER.size:]
+
+    def send(self, message: dict) -> None:
+        """No commands: keyframes come every 30 frames and Flow drops here instead of pausing."""
+
+    async def stop(self) -> None:
+        self.released.set()
+
+
+_waiting_hosts: dict[str, asyncio.Future[AgentHost]] = {}  # host id -> the viewer waiting for it
+
+
+@router.websocket("/windows/stream/host")
+async def windows_host(ws: WebSocket) -> None:
+    host_id = ws.headers.get("x-stream-id", "")
+    redeemed = redeem_ticket(host_id, HOST_WINDOWS)
+    waiting = _waiting_hosts.get(host_id)
+    if screen._authorized(ws) != "shared" or not redeemed or waiting is None:
+        await ws.close(code=1008)
+        return
+    await ws.accept()
+    if not waiting.done():  # the viewer may have left during the accept
+        host = AgentHost(ws)
+        waiting.set_result(host)
+        await host.released.wait()
+    try:
+        await ws.close()
+    except RuntimeError:  # the PC already closed
+        pass
+
+
 # --- viewer session ---------------------------------------------------------------
 
 def _number(value: object, limit: float) -> bool:
     return type(value) in (int, float) and 0 <= value <= limit  # NaN and Infinity fail this
 
 
+def _parse(text: str) -> dict:
+    """A JSON object from a peer; anything else is an empty one."""
+    try:
+        data = json.loads(text)
+    except (ValueError, RecursionError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _clock_reply(data: dict) -> str | None:
+    return json.dumps({"t": data["t"], "s": time.time() * 1000}) if _number(data.get("t"), 1e15) else None
+
+
+async def _send(ws: WebSocket, message: bytes | str) -> None:
+    try:
+        await (ws.send_bytes(message) if isinstance(message, bytes) else ws.send_text(message))
+    except RuntimeError:  # the socket closed under us
+        raise _Close(1006) from None
+
+
 class Session:
     """One viewer and its capture host, from accept to cleanup."""
 
-    def __init__(self, ws: WebSocket, target: str, host: HelperHost) -> None:
+    def __init__(self, ws: WebSocket, target: str, host: HelperHost | AgentHost) -> None:
         self.ws, self.target, self.host = ws, target, host
         self.started = time.monotonic()
         self.flow = Flow(self.started, adaptive=target == "mac")
@@ -375,14 +484,8 @@ class Session:
 
     async def _to_viewer(self) -> None:
         while True:
-            await self._send(await self.queue.get())
+            await _send(self.ws, await self.queue.get())
             self.frames += 1
-
-    async def _send(self, message: bytes | str) -> None:
-        try:
-            await (self.ws.send_bytes(message) if isinstance(message, bytes) else self.ws.send_text(message))
-        except RuntimeError:  # the socket closed under us
-            raise _Close(1006) from None
 
     async def _gate(self) -> None:
         while True:
@@ -407,12 +510,7 @@ class Session:
             text = message.get("text")
             if len(text if text is not None else message.get("bytes") or b"") > MAX_TEXT_CHARS:
                 raise _Close(1009)
-            try:
-                data = json.loads(text or "")
-            except (ValueError, RecursionError):
-                continue
-            if isinstance(data, dict):
-                await self._handle(data)
+            await self._handle(_parse(text or ""))
 
     async def _handle(self, data: dict) -> None:
         now = time.monotonic()
@@ -426,8 +524,8 @@ class Session:
         self._command(self.flow.pause_change(now))
         if isinstance(data.get("stats"), dict):
             self._record_stats(data["stats"])
-        if _number(data.get("t"), 1e15):
-            await self._send(json.dumps({"t": data["t"], "s": time.time() * 1000}))
+        if reply := _clock_reply(data):
+            await _send(self.ws, reply)
 
     def _record_stats(self, stats: dict) -> None:
         for name in ("p50", "p95", "fps"):
@@ -440,24 +538,33 @@ class Session:
 _live = dict.fromkeys(get_args(screen.Target), 0)  # current viewers per target
 
 
+async def _start_host(target: str) -> HelperHost | AgentHost:
+    if target == "windows":
+        return await AgentHost.start()
+    argv = helper_cmd(target)
+    if argv is None:
+        raise _Close(4005)
+    try:
+        return await HelperHost.start(argv)
+    except OSError as exc:
+        logger.warning("screen stream: helper did not start: %s", type(exc).__name__)
+        raise _Close(4005) from None
+
+
 async def _serve(ws: WebSocket, target: str) -> int:
     """Run one accepted viewer session; returns the close code."""
     # The box never relays Mac video: the phone connects to the Mac directly.
-    argv = helper_cmd(target) if enabled(target) and not (target == "mac" and screen._mac_gateway()) else None
-    if argv is None:
+    if not enabled(target) or (target == "mac" and screen._mac_gateway()):
         return 4005
     if _live[target] >= MAX_VIEWERS:
         return 4004
     _live[target] += 1
     try:
-        try:
-            host = await HelperHost.start(argv)
-        except OSError as exc:
-            logger.warning("screen stream: helper did not start: %s", type(exc).__name__)
-            return 4005
-        session = Session(ws, target, host)
+        session = Session(ws, target, await _start_host(target))
         await session.run()
         return session.code
+    except _Close as exc:
+        return exc.code
     finally:
         _live[target] -= 1
 

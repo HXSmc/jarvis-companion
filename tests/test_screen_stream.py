@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import importlib
+import io
 import json
 import logging
 import os
@@ -28,7 +29,8 @@ from starlette.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from conftest import AUTH_HEADER, IOS_AUTH_HEADER, IOS_TOKEN, TOKEN, WS_HEADERS_KWARG
-from gateway import screen, stream
+from common import ffmpeg_h264
+from gateway import agents, screen, stream
 
 # TestClient ends its event loop at once, so a finished helper's pipes can be collected after the loop closed.
 pytestmark = pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
@@ -312,7 +314,7 @@ def test_cap_third_viewer_4004_and_the_first_two_keep_streaming(helpers, gateway
             await one.recv(), await two.recv()
             async with connect() as three:
                 assert await _closed(three) == 4004
-            async with connect("windows") as other:  # the cap is per target
+            async with connect("minipc") as other:  # the cap is per target
                 assert await other.recv()
             for ws in (one, two):
                 await ws.send('{"ack":1}')
@@ -574,3 +576,219 @@ def test_no_helper_for_a_target_closes_4005(helpers, monkeypatch):
     assert _close_code("mac", IOS_AUTH_HEADER) == 4005
     monkeypatch.setattr(stream, "helper_cmd", lambda target: ["/nonexistent/helper"])
     assert _close_code("mac", IOS_AUTH_HEADER) == 4005
+
+
+# --- Windows host ---------------------------------------------------------------------------
+
+def _pc(gateway_server, scenario) -> None:
+    """scenario(connect, next_command, host): a fake PC agent on the real gateway.
+
+    next_command() answers and returns the next command; host(id, headers) opens the stream socket."""
+
+    async def main():
+        async with gateway_server() as base:
+            def dial(path, headers):
+                return websockets.connect(f"ws://{base}{path}", **{WS_HEADERS_KWARG: dict(headers)})
+
+            async with dial("/ws?role=windows", AUTH_HEADER) as agent:
+                async def next_command(ok=True, data="stream starting"):
+                    message = json.loads(await asyncio.wait_for(agent.recv(), 3))
+                    await agent.send(json.dumps({"id": message["id"], "ok": ok, "data": data}))
+                    return message["payload"]
+
+                def host(stream_id, headers=AUTH_HEADER):
+                    extra = {} if stream_id is None else {"X-Stream-Id": stream_id}
+                    return dial("/screen/windows/stream/host", {**headers, **extra})
+
+                await scenario(lambda: dial("/screen/windows/stream", IOS_AUTH_HEADER), next_command, host)
+        await _until(lambda: not any(stream._live.values()))
+        assert stream._waiting_hosts == {} and stream._tickets == {}
+
+    asyncio.run(main())
+
+
+FRAME = stream.VIEWER_HEADER.pack(1, 1.7e12) + b"\0\0\0\1\x67KEY"
+
+
+def test_windows_host_frames_reach_the_viewer_and_closing_it_closes_the_host(helpers, gateway_server):
+    async def scenario(connect, next_command, host):
+        async with connect() as viewer:
+            command = await next_command()
+            assert command["cmd"] == "stream_start" and set(command["args"]) == {"id"}
+            async with host(command["args"]["id"]) as pc:
+                await pc.send('{"t": 7}')
+                assert json.loads(await pc.recv())["t"] == 7
+                await pc.send(FRAME)
+                assert await asyncio.wait_for(viewer.recv(), 3) == FRAME
+                await viewer.close()
+                started = time.monotonic()
+                await _closed(pc)
+                assert time.monotonic() - started < 1
+
+    _pc(gateway_server, scenario)
+    assert helpers.procs == []
+
+
+def test_windows_host_rejects_bad_bearers_and_ids_before_accept(helpers, gateway_server):
+    async def refused(connection):
+        with pytest.raises(websockets.InvalidStatus) as exc_info:
+            async with connection:
+                pass
+        assert exc_info.value.response.status_code == 403
+
+    async def scenario(connect, next_command, host):
+        for headers in ({}, {"Authorization": "Bearer wrong"}, IOS_AUTH_HEADER, _cookie()):
+            async with connect() as viewer:
+                await refused(host((await next_command())["args"]["id"], headers))
+                await viewer.close()
+            await _until(lambda: not stream._live["windows"])
+        for stream_id in (None, "", "A" * 43, stream.mint_ticket(stream.VIEWER_MAC), stream.mint_ticket(stream.HOST_WINDOWS)):
+            await refused(host(stream_id))  # the last one is live, but no viewer waits for it
+        async with connect() as viewer:
+            stream_id = (await next_command())["args"]["id"]
+            async with host(stream_id) as pc:
+                await pc.send(FRAME)
+                await viewer.recv()
+                await refused(host(stream_id))
+
+    _pc_quick(gateway_server, scenario)
+
+
+def _pc_quick(gateway_server, scenario) -> None:
+    connect_s, stream.HOST_CONNECT_S = stream.HOST_CONNECT_S, 1.0
+    try:
+        _pc(gateway_server, scenario)
+    finally:
+        stream.HOST_CONNECT_S = connect_s
+
+
+def test_windows_host_expired_id_is_rejected(helpers, gateway_server, monkeypatch):
+    async def scenario(connect, next_command, host):
+        async with connect():
+            stream_id = (await next_command())["args"]["id"]
+            now = time.monotonic()
+            monkeypatch.setattr(stream, "_clock", lambda: now + 16)
+            with pytest.raises(websockets.InvalidStatus):
+                async with host(stream_id):
+                    pass
+
+    _pc_quick(gateway_server, scenario)
+
+
+@pytest.mark.parametrize("host_code, viewer_code", [(1000, 4006), (1011, 4006), (4005, 4005)])
+def test_windows_host_close_reaches_the_viewer(helpers, gateway_server, host_code, viewer_code):
+    async def scenario(connect, next_command, host):
+        async with connect() as viewer:
+            async with host((await next_command())["args"]["id"]) as pc:
+                await pc.send(FRAME)
+                await pc.close(host_code)
+            assert await _closed(viewer) == viewer_code
+
+    _pc(gateway_server, scenario)
+
+
+@pytest.mark.parametrize("message", [b"\1" + b"x" * (stream.MAX_AU_BYTES + 9), "x" * 1025])
+def test_windows_host_oversized_message_ends_1009(helpers, gateway_server, message):
+    async def scenario(connect, next_command, host):
+        async with connect() as viewer:
+            async with host((await next_command())["args"]["id"]) as pc:
+                await pc.send(message)
+                assert await _closed(viewer) == 1009
+
+    _pc(gateway_server, scenario)
+
+
+def test_windows_host_old_agent_4005_and_no_show_4006(helpers, gateway_server):
+    async def scenario(connect, next_command, host):
+        async with connect() as viewer:
+            await next_command(ok=False, data="refused")
+            assert await _closed(viewer) == 4005
+        async with connect() as viewer:
+            await next_command()  # agrees, then never connects
+            assert await _closed(viewer) == 4006
+
+    _pc_quick(gateway_server, scenario)
+
+
+def test_windows_host_offline_pc_is_4006_and_the_shared_token_cannot_ask(helpers):
+    assert _close_code("windows", IOS_AUTH_HEADER) == 4006
+    assert "stream_start" not in agents.SHARED_CMD_ALLOWLIST
+
+
+# --- FLV framer ---------------------------------------------------------------------------------
+
+SPS, PPS, IDR, DELTA = b"\x67\x64\0\x28sps", b"\x68pps", b"\x65" + b"i" * 300, b"\x41d"
+
+
+def _tag(body: bytes, kind: int = 9) -> bytes:
+    return bytes([kind]) + len(body).to_bytes(3, "big") + bytes(7) + body + (11 + len(body)).to_bytes(4, "big")
+
+
+def _nals(*nals: bytes) -> bytes:
+    return b"".join(len(n).to_bytes(4, "big") + n for n in nals)
+
+
+AVCC = (b"\1\x64\0\x28\xff\xe1" + len(SPS).to_bytes(2, "big") + SPS + b"\1" + len(PPS).to_bytes(2, "big") + PPS)
+FLV_HEAD = b"FLV\1\1\0\0\0\x09" + bytes(4) + _tag(b"onMetaData", 18) + _tag(b"\x17\0\0\0\0" + AVCC)
+KEY_TAG, DELTA_TAG = _tag(b"\x17\1\0\0\0" + _nals(b"\x06sei", IDR)), _tag(b"\x27\1\0\0\0" + _nals(DELTA))
+SC = b"\0\0\0\1"
+KEY_AU, DELTA_AU = SC + SPS + SC + PPS + SC + b"\x06sei" + SC + IDR, SC + DELTA
+
+
+def test_flv_becomes_annex_b_with_parameter_sets_before_the_keyframe():
+    got = list(ffmpeg_h264.frames(io.BytesIO(FLV_HEAD + KEY_TAG + DELTA_TAG + KEY_TAG)))
+    assert got == [(1, KEY_AU), (0, DELTA_AU), (1, KEY_AU)]
+
+
+def test_flv_frame_is_available_as_soon_as_its_bytes_arrive():
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd, "rb") as reader, os.fdopen(write_fd, "wb", 0) as writer:
+        frames = ffmpeg_h264.frames(reader)
+        writer.write(FLV_HEAD + KEY_TAG[:-4])  # not even its trailing size, let alone the next frame
+        signal.alarm(5)
+        try:
+            assert next(frames) == (1, KEY_AU)
+        finally:
+            signal.alarm(0)
+
+
+@pytest.mark.parametrize("tail", [
+    KEY_TAG[:5], KEY_TAG[:40], b"",
+    b"\x09" + (4 * 1024 * 1024 + 1).to_bytes(3, "big") + bytes(7) + b"x" * 99,
+    _tag(b"\x27\1\0\0\0" + b"\xff\xff\xff\xff\x41"),
+    _tag(b"\x27\1\0\0\0" + b"\0\0"),
+    _tag(b"\x17\0\0\0\0" + AVCC[:9]),
+    _tag(b"\x17\0\0\0\0" + AVCC[:-len(PPS) - 3]),
+])
+def test_flv_truncated_or_oversized_tag_stops_cleanly(tail):
+    assert list(ffmpeg_h264.frames(io.BytesIO(FLV_HEAD + DELTA_TAG + tail))) == [(0, DELTA_AU)]
+
+
+def test_flv_garbage_is_not_a_stream():
+    for data in (b"", b"FL", b"not an flv stream at all"):
+        assert list(ffmpeg_h264.frames(io.BytesIO(data))) == []
+
+
+def test_flv_wrapper_speaks_the_helper_wire_and_dies_with_its_ffmpeg(tmp_path):
+    fake = tmp_path / "ffmpeg.py"
+    fake.write_text("import os,sys,time\n"
+                    f"sys.stdout.buffer.write({FLV_HEAD + KEY_TAG!r}); sys.stdout.flush()\n"
+                    "print(os.getpid(), file=sys.stderr, flush=True); time.sleep(float(sys.argv[1]))\n")
+
+    async def main(sleep):
+        host = await stream.HelperHost.start([sys.executable, ffmpeg_h264.__file__, "--", sys.executable, str(fake), sleep])
+        flags, ts, au = await asyncio.wait_for(host.read(), 5)
+        assert (flags, au) == (1, KEY_AU) and abs(time.time() * 1000 - ts) < 5000
+        host.send({"pause": True})  # ignored
+        await _until(lambda: host._stderr)
+        pid = int(host._stderr.split()[0])
+        if sleep == "0":
+            with pytest.raises(asyncio.IncompleteReadError):  # ffmpeg ended, so the helper ends
+                await asyncio.wait_for(host.read(), 5)
+        else:
+            assert _alive(pid)
+        await host.stop()
+        assert not _alive(pid) and host._proc.returncode == (1 if sleep == "0" else 0)
+
+    asyncio.run(main("60"))
+    asyncio.run(main("0"))

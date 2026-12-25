@@ -19,11 +19,13 @@ import time
 
 import psutil
 
+from windows.agent import stream
+
 logger = logging.getLogger(__name__)
 
 ALLOWED = (
     "specs", "uptime", "disk", "processes", "wake", "sleep", "list_dir",
-    "screen_frame", "screen_input", "open", "diag_power",
+    "screen_frame", "screen_input", "open", "diag_power", "stream_start",
 )
 
 IS_WINDOWS = platform.system() == "Windows"
@@ -414,4 +416,5 @@ _HANDLERS = {
     "screen_input": _screen_input,
     "open": _open,
     "diag_power": _diag_power,
+    "stream_start": stream.start,
 }
