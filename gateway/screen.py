@@ -25,12 +25,13 @@ import secrets
 import subprocess
 import sys
 import time
+import urllib.parse
 import uuid
 from pathlib import Path
-from typing import Literal
+from typing import Collection, Literal
 
 import httpx
-from fastapi import APIRouter, HTTPException, Query, Request, Response
+from fastapi import APIRouter, HTTPException, Query, Request, Response, WebSocket
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field, model_validator
 from starlette.concurrency import run_in_threadpool
@@ -128,6 +129,35 @@ def _require(request: Request) -> str:
     if kind is None:
         raise HTTPException(status_code=401, detail=NOT_AUTHENTICATED)
     return kind
+
+
+async def ws_authorized(ws: WebSocket, extra_origins: Collection[str] = ()) -> bool:
+    """The rule for every /screen WebSocket, checked before accept().
+
+    A WebSocket carries .cookies/.headers like a Request, so _authorized serves
+    both. Cross-site WebSocket hijack guard: a cookie-authenticated connection
+    must prove same-origin (Origin netloc == the Host we serve, or the
+    tailscale serve base from _public_base) or come from an exact member of
+    extra_origins. Bearer connections are the iOS app: no Origin, no check.
+    """
+    kind = _authorized(ws)
+    if kind != "cookie":
+        return kind == "bearer"
+    origin = ws.headers.get("origin")
+    if not origin:
+        return False
+    if origin in extra_origins:
+        return True
+    allowed = {ws.headers.get("host", ""), urllib.parse.urlsplit(await _public_base()).netloc}
+    return urllib.parse.urlsplit(origin).netloc in allowed
+
+
+def set_session_cookie(response: Response) -> None:
+    response.set_cookie(
+        SESSION_COOKIE, _mint_session(),
+        max_age=SESSION_TTL_S, httponly=True, secure=True,
+        samesite="strict", path="/screen",
+    )
 
 
 _insecure_mac_url_logged = False
@@ -321,11 +351,7 @@ async def screen_page(request: Request, boot: str | None = Query(default=None)) 
     response = HTMLResponse(SCREEN_HTML.read_text().replace("/*CURSOR_JS*/", CURSOR_JS.read_text()),
                             headers={"Content-Security-Policy": "frame-ancestors 'self'"})
     if kind in ("bearer", "boot"):
-        response.set_cookie(
-            SESSION_COOKIE, _mint_session(),
-            max_age=SESSION_TTL_S, httponly=True, secure=True,
-            samesite="strict", path="/screen",
-        )
+        set_session_cookie(response)
     return response
 
 
