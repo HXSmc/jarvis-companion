@@ -1,7 +1,7 @@
 """H.264 capture of this PC for the gateway's live /screen stream.
 
 The gateway sends `stream_start` with a one-time id. A daemon thread then opens
-its own WebSocket to /screen/windows/stream/host (shared bearer + X-Stream-Id)
+its own WebSocket to /ws/windows/stream (shared bearer + X-Stream-Id)
 and sends <B flags><d gateway ms> + Annex-B per frame until that socket closes.
 ffmpeg does the capture and the NVENC encode with a constant argv; there is no
 software encoder. Capture loss (UAC, lock, mode change) ends ffmpeg, so it is
@@ -82,7 +82,7 @@ def _host_endpoint() -> tuple[str, str]:
     base, token = main.load_gateway_url(), main.load_token()
     if not base or not token:
         raise RuntimeError("no gateway URL or token")
-    return main._ws_url(base).partition("/ws?")[0] + "/screen/windows/stream/host", token
+    return main._ws_url(base).partition("/ws?")[0] + "/ws/windows/stream", token
 
 
 def _has_encoder(ffmpeg: str) -> bool:

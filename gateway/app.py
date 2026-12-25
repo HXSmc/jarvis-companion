@@ -92,7 +92,7 @@ app.add_middleware(desktop.DesktopAuth)  # desktop cookie -> ios_token, phone-ap
 if os.environ.get("SCREEN_CONTROL", "1") != "0":
     app.include_router(vnc.router)  # Mini PC VNC routes (/screen/minipc/novnc/*, /screen/minipc/ws); same SCREEN_CONTROL kill switch as screen.router.
     app.include_router(screen.router)
-    app.include_router(stream.router)  # /screen/{target}/stream: H.264 video; off unless SCREEN_STREAM_TARGETS lists the target
+    app.include_router(stream.router)  # /screen/{target}/stream + /ws/windows/stream (the PC's side): H.264 video; off unless SCREEN_STREAM_TARGETS lists the target
 
 
 if __name__ == "__main__":

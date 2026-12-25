@@ -18,9 +18,11 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import fastapi.routing
 import httpx
 import pytest
 import websockets
@@ -151,6 +153,54 @@ def test_auth_cookie_with_origin_and_ios_bearer_stream(helpers, origin):
         flags, ts = stream.VIEWER_HEADER.unpack_from(message := ws.receive_bytes())
         assert flags == 1 and abs(time.time() * 1000 - ts) < 10_000
         assert message[stream.VIEWER_HEADER.size:].startswith(b"\0\0\0\1\x67KEY")
+
+
+def _live_host_headers(monkeypatch) -> dict[str, str]:
+    """The shared token with a live one-time id: all that the PC's socket asks for."""
+    host_id = stream.mint_ticket(stream.HOST_WINDOWS)
+    monkeypatch.setitem(stream._waiting_hosts, host_id, SimpleNamespace(done=lambda: True))
+    return {**AUTH_HEADER, "X-Stream-Id": host_id}
+
+
+def _screen_routes() -> list[tuple[str, str]]:
+    """(method or "WS", path) of everything the app serves under /screen."""
+    from gateway.app import app
+
+    contexts = getattr(fastapi.routing, "iter_route_contexts", None)  # older FastAPI keeps app.routes flat
+    found = set()
+    for route in contexts(app.routes) if contexts else app.routes:
+        path = getattr(route, "path", None) or ""
+        if path == "/screen" or path.startswith("/screen/"):
+            found |= {(method, path) for method in getattr(route, "methods", None) or {"WS"}}
+    return sorted(found)
+
+
+SCREEN_BODIES = {"/screen/{target}/input": {"events": [{"type": "text", "text": "x"}]},
+                 "/screen/{target}/open": {"name": "Notes"}, "/screen/launch": {"target": "mac"}}
+
+
+def test_auth_shared_token_is_refused_on_every_screen_route(helpers, monkeypatch):
+    routes = _screen_routes()
+    assert {"/screen", "/screen/{target}/input", "/screen/minipc/ws", "/screen/{target}/stream"} <= {p for _, p in routes}
+    for method, template in routes:
+        for target in ("mac", "windows", "minipc") if "{target}" in template else ("",):
+            path = template.replace("{target}", target).replace("{path:path}", "core/rfb.js")
+            assert "{" not in path, f"teach this test to fill in {template}"
+            headers = _live_host_headers(monkeypatch)
+            if method == "WS":
+                with pytest.raises(WebSocketDisconnect) as exc_info:
+                    with _client().websocket_connect(path, headers=headers):
+                        pytest.fail(f"{path} accepted the shared token")
+                assert exc_info.value.code == 1008, path
+                continue
+            resp = _client().request(method, path, headers=headers, json=SCREEN_BODIES.get(template))
+            if path == "/screen/launch":  # the one older exception: it may push to the phone, never get the boot URL
+                assert resp.status_code == 200 and set(resp.json()) == {"pushed"}
+                continue
+            # the Mac sign-in ignores bearers: it takes only a one-time ticket, which the shared token cannot mint
+            detail = stream.TICKET_REFUSED_DETAIL if path.endswith("/stream/session") else screen.SHARED_TOKEN_DETAIL
+            assert (resp.status_code, resp.json()["detail"]) == (403, detail), (method, path)
+    assert helpers.procs == []
 
 
 # --- ticket ------------------------------------------------------------------------
@@ -754,6 +804,9 @@ def test_off_switch_screen_control_removes_the_routes(helpers, monkeypatch):
         with pytest.raises(WebSocketDisconnect):
             with client.websocket_connect("/screen/mac/stream", headers=dict(IOS_AUTH_HEADER)):
                 pass
+        with pytest.raises(WebSocketDisconnect):
+            with client.websocket_connect("/ws/windows/stream", headers=_live_host_headers(monkeypatch)):
+                pass
     finally:
         monkeypatch.delenv("SCREEN_CONTROL")
         importlib.reload(app_module)
@@ -787,7 +840,7 @@ def _pc(gateway_server, scenario) -> None:
 
                 def host(stream_id, headers=AUTH_HEADER):
                     extra = {} if stream_id is None else {"X-Stream-Id": stream_id}
-                    return dial("/screen/windows/stream/host", {**headers, **extra})
+                    return dial("/ws/windows/stream", {**headers, **extra})
 
                 await scenario(lambda: dial("/screen/windows/stream", IOS_AUTH_HEADER), next_command, host)
         await _until(lambda: not any(stream._live.values()))
@@ -908,7 +961,7 @@ def test_windows_host_that_connects_for_a_refused_viewer_is_closed(helpers, gate
             async with dial("/ws?role=windows", AUTH_HEADER) as agent, dial("/screen/windows/stream", IOS_AUTH_HEADER) as viewer:
                 message = json.loads(await agent.recv())
                 stream_id = message["payload"]["args"]["id"]
-                async with dial("/screen/windows/stream/host", {**AUTH_HEADER, "X-Stream-Id": stream_id}) as pc:
+                async with dial("/ws/windows/stream", {**AUTH_HEADER, "X-Stream-Id": stream_id}) as pc:
                     await agent.send(json.dumps({"id": message["id"], "ok": False, "data": "error"}))
                     assert await _closed(viewer) == 4005
                     assert await asyncio.wait_for(_closed(pc), 1) == 1000

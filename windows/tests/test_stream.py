@@ -111,7 +111,7 @@ def test_stream_start_sends_frames_with_gateway_time_and_the_one_time_id(ffmpeg,
     assert (flags, gateway.frames[0][9:]) == (1, KEYFRAME)
     assert abs(ts - (time.time() * 1000 + 5000)) < 3000
     request = gateway.requests[0]
-    assert request.path == "/screen/windows/stream/host"
+    assert request.path == "/ws/windows/stream"
     assert request.headers["X-Stream-Id"] == STREAM_ID
     assert request.headers["Authorization"] == "Bearer fixture-token"
 
