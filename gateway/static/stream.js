@@ -33,7 +33,7 @@ function createStreamClient(hooks) {
   var target = null;              // what start() asked for, null = stopped
   var retryTimer = null, retryMs = STREAM_RETRY_MIN_MS;
   var noDecoder = false;          // for this page load
-  var refused = {};               // targets that answered 1008 or 4005, for this page load
+  var refused = {};               // targets not to ask again in this page load
 
   function send(c, message) {
     if (c.ws && c.ws.readyState === 1) c.ws.send(JSON.stringify(message));
@@ -78,6 +78,9 @@ function createStreamClient(hooks) {
 
   function fail(c, final) {
     if (c !== conn) return;
+    // The Mac took the ticket but its socket never opened: the browser did not keep the
+    // cookie. Every retry would mint another session and push out the owner's older ones.
+    if (c.exchanged && !c.opened) final = refused[target] = true;
     if (Date.now() - c.openedAt > STREAM_RETRY_MIN_MS) retryMs = STREAM_RETRY_MIN_MS; // it did work for a while
     close();
     if (final) return;
@@ -90,14 +93,16 @@ function createStreamClient(hooks) {
     if (typeof VideoDecoder === "undefined") { noDecoder = true; return; }
     var now = Date.now();
     var c = conn = { ws: null, decoder: null, codec: null, needKey: true, keyAsked: now, errors: 0,
-      seen: now, openedAt: now, statsAt: now, latency: [], reported: false, rtt: Infinity, offset: 0, chain: Promise.resolve() };
+      seen: now, openedAt: now, statsAt: now, latency: [], reported: false, exchanged: false, opened: false, rtt: Infinity, offset: 0, chain: Promise.resolve() };
     c.timer = setInterval(function () {
       if (Date.now() - c.seen > STREAM_SILENT_MS) return fail(c);
       send(c, { t: Date.now() });
       if (Date.now() - c.statsAt >= STREAM_STATS_MS) sendStats(c);
     }, 1000);
     socketBase(target).then(function (base) {
-      if (c === conn) connect(c, base);
+      if (c !== conn) return;
+      c.exchanged = base !== location.origin;
+      connect(c, base);
     }).catch(function () { fail(c); });
   }
 
@@ -122,7 +127,7 @@ function createStreamClient(hooks) {
     c.seen = Date.now();
     var ws = c.ws = new WebSocket(base.replace(/^http/, "ws") + "/screen/" + target + "/stream");
     ws.binaryType = "arraybuffer";
-    ws.onopen = function () { c.seen = Date.now(); send(c, { t: Date.now() }); };
+    ws.onopen = function () { c.opened = true; c.seen = Date.now(); send(c, { t: Date.now() }); };
     ws.onclose = function (e) {
       if (c !== conn) return;
       if (e.code === 1008 || e.code === 4005) refused[target] = true;

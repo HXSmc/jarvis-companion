@@ -256,6 +256,7 @@ def test_mac_page_without_a_base_and_the_pc_connect_to_their_own_origin():
     """)
 
 
+MAC_ELSEWHERE = "{ ticket: { ticket: 'T', base: 'https://mac.test' } }"  # the page came from the box
 # name -> (boot options, JS that causes the fallback after `play`, does it retry)
 FALLBACKS = {
     "no_webcodecs": ("{ noWebCodecs: true }", None, False),
@@ -265,6 +266,9 @@ FALLBACKS = {
     "bad_base": ("{ ticket: { ticket: 'T', base: 'http://mac.test' } }", None, True),
     "exchange_failed": ("{ sessionFails: true, ticket: { ticket: 'T', base: 'https://mac.test' } }", None, True),
     "socket_refused": ("{}", "await e.ws.drop(1006);", True),
+    "mac_cookie_not_stored": (MAC_ELSEWHERE, "await e.ws.drop(1006);", False),
+    "mac_socket_never_opens": (MAC_ELSEWHERE, "await e.advance(5000);", False),
+    "mac_drops_after_opening": (MAC_ELSEWHERE, "await e.ws.open(); await e.ws.drop(1006);", True),
     "socket_never_opens": ("{}", "await e.advance(5000);", True),
     "second_decoder_error": ("{}", "await e.play(); e.decoders[0].fail(); await e.ws.video(); e.decoders[1].fail(); await flush();", True),
     "decode_always_fails": ("{ breakDecoder: true }", "await e.ws.open(); await e.ws.video(); await e.ws.video();", True),
