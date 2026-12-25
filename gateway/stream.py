@@ -1,0 +1,476 @@
+"""H.264 screen stream: one WebSocket per viewer, encoded video down, small JSON up.
+
+WS /screen/{target}/stream uses the same rule as every /screen socket
+(screen.ws_authorized: screen_session cookie + Origin, or the ios bearer). The
+JPEG and noVNC routes stay as the page's automatic fallback.
+
+Mac video goes phone -> Mac directly, because relaying it through the box costs
+two slow hops. The page's cookie belongs to the box, so it fetches a one-time
+ticket (POST /screen/mac/stream/ticket) and exchanges it on the Mac's own origin
+(POST /screen/mac/stream/session) for a normal screen_session cookie. A ticket
+never opens a socket.
+
+Helper stdout: <I len><B flags><d capture unix ms> little-endian + Annex-B
+access unit; len 0 = heartbeat. Helper stdin: JSON lines {"keyframe": true},
+{"pause": bool}, {"bitrate": bps}; EOF = exit. Viewer binary messages carry the
+same header without len. SCREEN_STREAM_TARGETS (empty by default) is the off switch.
+
+Close codes: 1008 auth, 1009 too big, 4004 viewer cap, 4005 target cannot
+stream here, 4006 host died or went silent, 4007 viewer silent.
+Nothing here logs a frame, ticket, cookie, Origin or URL.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import collections
+import json
+import logging
+import os
+import re
+import secrets
+import struct
+import sys
+import time
+from pathlib import Path
+from typing import get_args
+
+from fastapi import APIRouter, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
+from starlette.websockets import WebSocketState
+
+from gateway import screen
+
+logger = logging.getLogger(__name__)
+# uvicorn only configures its own loggers: without a handler the session line never reaches the service log.
+if not logger.handlers:
+    logger.addHandler(logging.StreamHandler())
+    logger.setLevel(logging.INFO)
+
+router = APIRouter(prefix="/screen")
+
+HELPER_HEADER = struct.Struct("<IBd")
+VIEWER_HEADER = struct.Struct("<Bd")
+FLAG_KEY = 1
+
+MAX_VIEWERS = 2  # per target; extra -> 4004
+MAX_AU_BYTES = 4 * 1024 * 1024
+MAX_TEXT_CHARS = 1024
+FIRST_KEY_S = 5.0
+HOST_SILENT_S = 5.0
+VIEWER_SILENT_S = 10.0
+STOP_S = 2.0
+GATE_INTERVAL_S = 0.015
+KEYFRAME_INTERVAL_S = 0.5
+
+START_BITRATE = 1_500_000
+MIN_BITRATE = 300_000
+MAX_BITRATE = 4_000_000
+
+MAC_HELPER = Path.home() / ".jarvis" / "bin" / "jarvis-screen-stream"
+
+STREAM_OFF_DETAIL = "stream not enabled"
+TICKET_REFUSED_DETAIL = "ticket refused"
+
+
+def enabled(target: str) -> bool:
+    """Whether SCREEN_STREAM_TARGETS (read per call) lists this target."""
+    names = {name.strip() for name in os.environ.get("SCREEN_STREAM_TARGETS", "").split(",")}
+    return target in names
+
+
+def helper_cmd(target: str) -> list[str] | None:
+    """Capture helper argv for a target, or None when this gateway cannot stream it."""
+    if target == "mac" and sys.platform == "darwin" and MAC_HELPER.is_file():
+        return [str(MAC_HELPER), "--bitrate", str(START_BITRATE)]
+    return None
+
+
+# --- one-time tickets and the Mac sign-in --------------------------------------
+
+TICKET_TTL_S = 15.0
+MAX_TICKETS = 16
+VIEWER_MAC = "viewer:mac"
+
+_TICKET_RE = re.compile(r"[A-Za-z0-9_-]{43}")
+_ORIGIN_RE = re.compile(r"https://[A-Za-z0-9.-]+(:[0-9]{1,5})?")
+_clock = time.monotonic
+# ticket -> (purpose, expiry), oldest first. Restart the gateway to reset.
+_tickets: dict[str, tuple[str, float]] = {}
+
+
+def mint_ticket(purpose: str) -> str:
+    while len(_tickets) >= MAX_TICKETS:
+        del _tickets[next(iter(_tickets))]
+    ticket = secrets.token_urlsafe(32)
+    _tickets[ticket] = (purpose, _clock() + TICKET_TTL_S)
+    return ticket
+
+
+def redeem_ticket(ticket: str, purpose: str) -> bool:
+    """Consume a ticket, whatever the outcome; True if it was live and for this purpose."""
+    found, expiry = _tickets.pop(ticket, ("", 0.0))
+    return found == purpose and _clock() < expiry
+
+
+_bad_origin_logged = False
+
+
+def stream_origins() -> frozenset[str]:
+    """Exact https origins from SCREEN_STREAM_ORIGINS; anything else is ignored."""
+    entries = {e.strip() for e in os.environ.get("SCREEN_STREAM_ORIGINS", "").split(",")} - {""}
+    good = frozenset(e for e in entries if _ORIGIN_RE.fullmatch(e))
+    global _bad_origin_logged
+    if len(good) != len(entries) and not _bad_origin_logged:
+        _bad_origin_logged = True
+        logger.error("screen stream: SCREEN_STREAM_ORIGINS has entries that are not https://host[:port]; ignored")
+    return good
+
+
+@router.post("/mac/stream/ticket")
+async def stream_ticket(request: Request) -> dict:
+    screen._require(request)
+    if not enabled("mac"):
+        raise HTTPException(status_code=404, detail=STREAM_OFF_DETAIL)
+    base = screen._mac_gateway()
+    if base is None:
+        return {"ticket": mint_ticket(VIEWER_MAC)}
+    resp = await screen._mac_forward("POST", "stream/ticket")
+    try:
+        ticket = resp.json()["ticket"]
+    except (ValueError, KeyError, TypeError):
+        ticket = None
+    if not isinstance(ticket, str) or not _TICKET_RE.fullmatch(ticket):
+        raise HTTPException(status_code=503, detail=screen.MAC_OFFLINE_DETAIL)
+    return {"ticket": ticket, "base": base}
+
+
+@router.post("/mac/stream/session")
+async def stream_session(request: Request) -> Response:
+    """Trade a viewer ticket for the normal screen_session cookie (Mac gateway only)."""
+    if not enabled("mac") or screen._mac_gateway():
+        raise HTTPException(status_code=404, detail=STREAM_OFF_DETAIL)
+    body = b""
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > 64:  # unauthenticated route: never buffer more than a ticket
+            raise HTTPException(status_code=403, detail=TICKET_REFUSED_DETAIL)
+    redeemed = redeem_ticket(body.decode("ascii", "replace"), VIEWER_MAC)
+    if not redeemed or request.headers.get("origin") not in stream_origins():
+        raise HTTPException(status_code=403, detail=TICKET_REFUSED_DETAIL)
+    response = Response(status_code=204)
+    if screen._authorized(request) != "cookie":  # reopening must not evict a live session
+        screen.set_session_cookie(response)
+    return response
+
+
+# --- flow control ----------------------------------------------------------------
+
+class Flow:
+    """Ack-based flow control for one viewer. Pure: the caller passes the clock (seconds).
+
+    adaptive hosts (the Mac helper) are paused before they encode and follow a
+    bitrate; the others cannot be steered, so their frames are dropped here
+    until the link is clear AND the next keyframe arrives.
+    """
+
+    # shortcut: fixed bitrate for ffmpeg hosts, restart ffmpeg at a lower rate if the live log shows fps under 10
+
+    MIN_RTT_WINDOW_S = 30.0
+    ASSUMED_RTT_MS = 1000.0  # before the first ack: a slow first keyframe must not pile frames behind it
+
+    def __init__(self, now: float, adaptive: bool) -> None:
+        self.adaptive = adaptive
+        self.viewer_paused = False
+        self.bitrate = START_BITRATE
+        self._unacked: collections.deque[float] = collections.deque()
+        self._rtts: collections.deque[tuple[float, float]] = collections.deque()  # rising rtt, so [0] is the minimum
+        self._paused = False
+        self._need_key = False
+        self._raised = now
+        self._cut = float("-inf")
+
+    @property
+    def min_rtt(self) -> float:
+        return self._rtts[0][1] if self._rtts else self.ASSUMED_RTT_MS
+
+    def oldest_age(self, now: float) -> float:
+        return now - self._unacked[0] if self._unacked else 0.0
+
+    def blocked(self, now: float) -> bool:
+        return (self.viewer_paused
+                or self.oldest_age(now) * 1000 > self.min_rtt + 60
+                or len(self._unacked) > max(2, self.min_rtt / 33 + 2))
+
+    def admit(self, now: float, key: bool) -> bool:
+        """Whether to forward this frame; a forwarded frame counts as in flight."""
+        if not self.adaptive:
+            if self.blocked(now):
+                self._need_key = True
+                return False
+            if self._need_key and not key:
+                return False
+            self._need_key = False
+        self._unacked.append(now)
+        return True
+
+    def pause_change(self, now: float) -> dict | None:
+        want = self.blocked(now)
+        if not self.adaptive or want == self._paused:
+            return None
+        self._paused = want
+        return {"pause": want}
+
+    def ack(self, now: float) -> dict | None:
+        """Record one ack; returns a bitrate change for the host, if any."""
+        if not self._unacked:
+            return None
+        rtt = (now - self._unacked.popleft()) * 1000
+        while self._rtts and self._rtts[-1][1] >= rtt:
+            self._rtts.pop()
+        self._rtts.append((now, rtt))
+        while now - self._rtts[0][0] > self.MIN_RTT_WINDOW_S:
+            self._rtts.popleft()
+        if not self.adaptive:
+            return None
+        excess, bitrate = rtt - self.min_rtt, self.bitrate
+        if excess > 120 and now - self._cut > max(0.3, self.min_rtt / 500):
+            bitrate = max(MIN_BITRATE, int(bitrate * 0.7))
+            self._cut = self._raised = now
+        elif excess < 60 and now - self._raised > 1 and now - self._cut > 2:
+            bitrate = min(MAX_BITRATE, int(bitrate * 1.1))
+            self._raised = now
+        if bitrate == self.bitrate:
+            return None
+        self.bitrate = bitrate
+        return {"bitrate": bitrate}
+
+
+# --- capture host -----------------------------------------------------------------
+
+class _Close(Exception):
+    """Ends the session with this WebSocket close code."""
+
+    def __init__(self, code: int) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+class HelperHost:
+    """A local capture helper process speaking the stdin/stdout wire above."""
+
+    def __init__(self, proc: asyncio.subprocess.Process) -> None:
+        self._proc = proc
+        self._stderr = b""
+        self._stderr_task = asyncio.create_task(self._read_stderr())
+
+    @classmethod
+    async def start(cls, argv: list[str]) -> "HelperHost":
+        pipe = asyncio.subprocess.PIPE
+        return cls(await asyncio.create_subprocess_exec(*argv, stdin=pipe, stdout=pipe, stderr=pipe))
+
+    async def _read_stderr(self) -> None:
+        while chunk := await self._proc.stderr.read(4096):
+            self._stderr = (self._stderr + chunk)[-4096:]
+
+    async def read(self) -> tuple[int, float, bytes]:
+        """One access unit; empty = heartbeat."""
+        header = await self._proc.stdout.readexactly(HELPER_HEADER.size)
+        length, flags, ts = HELPER_HEADER.unpack(header)
+        if length > MAX_AU_BYTES:
+            raise _Close(1009)
+        return flags, ts, await self._proc.stdout.readexactly(length)
+
+    def send(self, message: dict) -> None:
+        self._proc.stdin.write(json.dumps(message).encode() + b"\n")
+
+    async def _discard_stdout(self) -> None:
+        while await self._proc.stdout.read(65536):
+            pass
+
+    async def stop(self) -> None:
+        """stdin EOF asks the helper to exit; kill it after STOP_S; always reap it."""
+        self._proc.stdin.close()
+        drain = asyncio.create_task(self._discard_stdout())  # a full pipe would block its exit
+        try:
+            await asyncio.wait_for(self._proc.wait(), STOP_S)
+        except asyncio.TimeoutError:
+            try:
+                self._proc.kill()
+            except ProcessLookupError:
+                pass
+            await self._proc.wait()
+        await asyncio.wait([drain, self._stderr_task], timeout=1.0)
+        drain.cancel()
+        self._stderr_task.cancel()
+        lines = self._stderr.decode("utf-8", "replace").strip().splitlines()
+        if lines:
+            text = "".join(c if c.isprintable() else "?" for c in lines[-1][:200])
+            logger.warning("screen stream helper: %s", text)
+
+
+# --- viewer session ---------------------------------------------------------------
+
+def _number(value: object, limit: float) -> bool:
+    return type(value) in (int, float) and 0 <= value <= limit  # NaN and Infinity fail this
+
+
+class Session:
+    """One viewer and its capture host, from accept to cleanup."""
+
+    def __init__(self, ws: WebSocket, target: str, host: HelperHost) -> None:
+        self.ws, self.target, self.host = ws, target, host
+        self.started = time.monotonic()
+        self.flow = Flow(self.started, adaptive=target == "mac")
+        self.queue: asyncio.Queue[bytes] = asyncio.Queue()
+        self.frames = 0
+        self.stats: dict[str, float] = {}
+        self.code = 1012  # gateway shutdown, unless a task ends the session first
+        self._last_keyframe = float("-inf")
+
+    async def run(self) -> None:
+        tasks = [asyncio.create_task(c()) for c in (self._from_viewer, self._from_host, self._to_viewer, self._gate)]
+        try:
+            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            self.code = self._close_code(next(t for t in tasks if t.done()))
+        finally:
+            # Shielded: a cancelled handler must still stop and reap the helper.
+            await asyncio.shield(asyncio.create_task(self._cleanup(tasks)))
+
+    @staticmethod
+    def _close_code(task: asyncio.Task) -> int:
+        exc = task.exception()
+        if isinstance(exc, (_Close, WebSocketDisconnect)):
+            return exc.code
+        if isinstance(exc, (asyncio.IncompleteReadError, asyncio.TimeoutError)):
+            return 4006
+        logger.warning("screen stream: session ended by %s", type(exc).__name__)
+        return 1011
+
+    async def _cleanup(self, tasks: list[asyncio.Task]) -> None:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        try:
+            await self.host.stop()
+        finally:
+            s = self.stats
+            logger.info(
+                "screen stream: target=%s secs=%d frames=%d p50=%s p95=%s fps=%s hw=%s code=%d",
+                self.target, time.monotonic() - self.started, self.frames,
+                *(f"{s[k]:g}" if k in s else "-" for k in ("p50", "p95", "fps", "hw")), self.code,
+            )
+
+    async def _from_host(self) -> None:
+        key_deadline = time.monotonic() + FIRST_KEY_S
+        started = False
+        while True:
+            timeout = HOST_SILENT_S if started else key_deadline - time.monotonic()
+            flags, ts, au = await asyncio.wait_for(self.host.read(), timeout)
+            if not au:
+                continue
+            key = bool(flags & FLAG_KEY)
+            started = started or key
+            if self.flow.admit(time.monotonic(), key):
+                self.queue.put_nowait(VIEWER_HEADER.pack(flags, ts) + au)
+
+    async def _to_viewer(self) -> None:
+        while True:
+            await self._send(await self.queue.get())
+            self.frames += 1
+
+    async def _send(self, message: bytes | str) -> None:
+        try:
+            await (self.ws.send_bytes(message) if isinstance(message, bytes) else self.ws.send_text(message))
+        except RuntimeError:  # the socket closed under us
+            raise _Close(1006) from None
+
+    async def _gate(self) -> None:
+        while True:
+            now = time.monotonic()
+            if self.flow.oldest_age(now) > VIEWER_SILENT_S:
+                raise _Close(4007)
+            self._command(self.flow.pause_change(now))
+            await asyncio.sleep(GATE_INTERVAL_S)
+
+    def _command(self, message: dict | None) -> None:
+        if message is not None:
+            self.host.send(message)
+
+    async def _from_viewer(self) -> None:
+        while True:
+            try:
+                message = await asyncio.wait_for(self.ws.receive(), VIEWER_SILENT_S)
+            except asyncio.TimeoutError:
+                raise _Close(4007) from None
+            if message["type"] == "websocket.disconnect":
+                raise _Close(message.get("code") or 1005)
+            text = message.get("text")
+            if len(text if text is not None else message.get("bytes") or b"") > MAX_TEXT_CHARS:
+                raise _Close(1009)
+            try:
+                data = json.loads(text or "")
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(data, dict):
+                await self._handle(data)
+
+    async def _handle(self, data: dict) -> None:
+        now = time.monotonic()
+        if data.get("ack") == 1:
+            self._command(self.flow.ack(now))
+        if data.get("keyframe") is True and now - self._last_keyframe >= KEYFRAME_INTERVAL_S:
+            self._last_keyframe = now
+            self.host.send({"keyframe": True})
+        if isinstance(data.get("pause"), bool):
+            self.flow.viewer_paused = data["pause"]
+        self._command(self.flow.pause_change(now))
+        if isinstance(data.get("stats"), dict):
+            self._record_stats(data["stats"])
+        if _number(data.get("t"), 1e15):
+            await self._send(json.dumps({"t": data["t"], "s": time.time() * 1000}))
+
+    def _record_stats(self, stats: dict) -> None:
+        for name in ("p50", "p95", "fps"):
+            if _number(stats.get(name), 100_000):
+                self.stats[name] = stats[name]
+        if isinstance(stats.get("hw"), bool):
+            self.stats["hw"] = int(stats["hw"])
+
+
+_live = dict.fromkeys(get_args(screen.Target), 0)  # current viewers per target
+
+
+async def _serve(ws: WebSocket, target: str) -> int:
+    """Run one accepted viewer session; returns the close code."""
+    # The box never relays Mac video: the phone connects to the Mac directly.
+    argv = helper_cmd(target) if enabled(target) and not (target == "mac" and screen._mac_gateway()) else None
+    if argv is None:
+        return 4005
+    if _live[target] >= MAX_VIEWERS:
+        return 4004
+    _live[target] += 1
+    try:
+        try:
+            host = await HelperHost.start(argv)
+        except OSError as exc:
+            logger.warning("screen stream: helper did not start: %s", type(exc).__name__)
+            return 4005
+        session = Session(ws, target, host)
+        await session.run()
+        return session.code
+    finally:
+        _live[target] -= 1
+
+
+@router.websocket("/{target}/stream")
+async def stream_ws(ws: WebSocket, target: screen.Target) -> None:
+    if not await screen.ws_authorized(ws, stream_origins() if target == "mac" else ()):
+        await ws.close(code=1008)
+        return
+    await ws.accept()
+    code = await _serve(ws, target)
+    if ws.client_state is WebSocketState.CONNECTED and code != 1006:  # 1006 = already gone
+        try:
+            await ws.close(code=code)
+        except RuntimeError:  # it closed while the helper was stopping
+            pass
