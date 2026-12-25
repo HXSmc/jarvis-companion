@@ -6,6 +6,7 @@ received so far, so a test can see what reached the helper. Modes:
   --hang         send nothing
   --one-frame    one keyframe, then only silence
   --oversized    claim a 4 MiB + 1 access unit and send no body
+  --flood        1 MiB units as fast as they are read
   --ignore-eof   keep running after stdin closes
 """
 
@@ -37,6 +38,9 @@ def heartbeat() -> None:
 
 
 print("fake helper up", file=sys.stderr, flush=True)
+if "--flood" in sys.argv:
+    while True:
+        send(1, bytes(1024 * 1024))
 if "--oversized" in sys.argv:
     out.write(HEADER.pack(4 * 1024 * 1024 + 1, 1, 0.0))
     out.flush()

@@ -222,6 +222,48 @@ def test_ticket_allow_list_ignores_anything_but_exact_https(listed, monkeypatch,
     assert len([r for r in caplog.records if "SCREEN_STREAM_ORIGINS" in r.message]) == (1 if allow else 0)
 
 
+def _session_request(receive) -> Request:
+    return Request({"type": "http", "method": "POST", "path": "/screen/mac/stream/session", "query_string": b"",
+                    "headers": [(b"origin", BOX_ORIGIN.encode())]}, receive)
+
+
+def test_ticket_body_that_aborts_or_never_ends_is_a_quiet_403(listed, monkeypatch):
+    monkeypatch.setattr(stream, "TICKET_BODY_S", 0.2)
+
+    async def exchange(*parts):
+        parts = list(parts)
+
+        async def receive():
+            return parts.pop(0) if parts else await asyncio.sleep(3600)
+
+        with pytest.raises(stream.HTTPException) as exc_info:  # any other error is a traceback in the log
+            await asyncio.wait_for(stream.stream_session(_session_request(receive)), 2)
+        assert exc_info.value.status_code == 403
+
+    ticket = {"type": "http.request", "body": _mint().encode(), "more_body": True}
+    asyncio.run(exchange({**ticket, "body": b"x"}, {"type": "http.disconnect"}))
+    asyncio.run(exchange(ticket))
+
+
+@pytest.mark.parametrize("content_type", [None, "text/plain"])
+def test_cookie_input_needs_a_json_content_type(helpers, monkeypatch, content_type):
+    """Tailnet pages are same-site, so the Mac cookie rides their no-cors POSTs. Those cannot send
+    a JSON Content-Type, and FastAPI's strict_content_type (default since 0.132.0) refuses the rest."""
+    from mac.screen import driver
+
+    typed = []
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(driver, "send_events", lambda events, **kwargs: typed.append(events))
+    body = json.dumps({"events": [{"type": "text", "text": "x"}]})
+
+    def post(content_type):
+        headers = {**_cookie(), **({"Content-Type": content_type} if content_type else {})}
+        return _client().post("/screen/mac/input", content=body, headers=headers).status_code
+
+    assert post(content_type) == 422 and typed == []
+    assert post("application/json") == 200 and len(typed) == 1
+
+
 def test_ticket_never_opens_the_socket(listed):
     for shape in ({"headers": {"Origin": BOX_ORIGIN, "Authorization": f"Bearer {_mint()}"}},
                   {"headers": {"Origin": BOX_ORIGIN, "X-Stream-Id": _mint()}},
@@ -291,6 +333,80 @@ def test_ticket_box_mac_down_is_503_and_box_never_relays(helpers, monkeypatch):
 def test_oversized_access_unit_closes_1009_without_its_body(helpers):
     helpers.args = ["--oversized"]  # sends no body: reading it would end in 4006 instead
     assert _close_code("mac", IOS_AUTH_HEADER) == 1009
+
+
+class StuckViewer:
+    """A viewer that keeps sending but never reads: every send to it blocks."""
+
+    def __init__(self, *messages: str) -> None:
+        self.messages = list(messages)
+
+    async def receive(self):
+        if not self.messages:
+            await asyncio.sleep(0.05)
+        return {"type": "websocket.receive", "text": self.messages.pop(0) if self.messages else '{"ack":1}'}
+
+    async def send_bytes(self, message):
+        await asyncio.sleep(3600)
+
+    async def send_text(self, message):
+        await asyncio.sleep(3600)
+
+
+def test_stuck_viewer_that_never_reads_a_reply_is_closed(helpers, monkeypatch):
+    """The clock reply blocks the reader, so the reader's own silence timer cannot run."""
+    monkeypatch.setattr(stream, "VIEWER_SILENT_S", 0.5)
+
+    class AcksItsOnlyFrame(StuckViewer):
+        def __init__(self):
+            super().__init__('{"ack":1}', '{"t":1}')
+            self.got_frame = asyncio.Event()
+
+        async def receive(self):
+            await self.got_frame.wait()  # nothing is left unacked, so only the reply can time out
+            return await super().receive()
+
+        async def send_bytes(self, message):
+            self.got_frame.set()
+
+    async def main():
+        code = await asyncio.wait_for(stream._serve(AcksItsOnlyFrame(), "mac"), 4)
+        assert code == 4007 and not helpers.alive() and stream._live["mac"] == 0
+
+    asyncio.run(main())
+
+
+def test_stuck_viewer_cannot_queue_unbounded_frames(helpers, monkeypatch):
+    """Forged acks hide the unread frames from the flow control; the byte limit still holds."""
+    sessions = []
+    init = stream.Session.__init__
+    monkeypatch.setattr(stream.Session, "__init__", lambda self, *a: (init(self, *a), sessions.append(self))[0])
+    helpers.args = ["--flood"]
+
+    async def main():
+        started = time.monotonic()
+        code = await asyncio.wait_for(stream._serve(StuckViewer(*['{"ack":1}'] * 1000), "mac"), 9)
+        assert code == 4007 and time.monotonic() - started < 8  # well before the send timeout
+        assert not helpers.alive()
+
+    asyncio.run(main())
+    assert sessions[0].queued_bytes <= stream.MAX_QUEUED_BYTES + 1024 * 1024 + stream.VIEWER_HEADER.size
+
+
+def test_sent_frames_do_not_count_as_queued(helpers, gateway_server, monkeypatch):
+    monkeypatch.setattr(stream, "MAX_QUEUED_BYTES", 400)
+    monkeypatch.setattr(stream, "KEYFRAME_INTERVAL_S", 0)
+
+    async def scenario(connect):
+        async with connect() as ws:
+            total = len(await ws.recv())
+            for _ in range(8):
+                await ws.send('{"ack":1}')
+                await ws.send('{"keyframe":true}')
+                total += len(await asyncio.wait_for(ws.recv(), 3))
+            assert total > 400
+
+    _run(gateway_server, scenario)
 
 
 def test_text_limit(helpers, gateway_server):

@@ -40,6 +40,7 @@ from pathlib import Path
 from typing import get_args
 
 from fastapi import APIRouter, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
+from starlette.requests import ClientDisconnect
 from starlette.websockets import WebSocketState
 
 from gateway import screen
@@ -61,6 +62,7 @@ FLAG_KEY = 1
 MAX_VIEWERS = 2  # per target; extra -> 4004
 MAX_AU_BYTES = 4 * 1024 * 1024
 MAX_TEXT_CHARS = 1024
+MAX_QUEUED_BYTES = 2 * MAX_AU_BYTES  # frames waiting for one viewer
 FIRST_KEY_S = 5.0
 HOST_SILENT_S = 5.0
 VIEWER_SILENT_S = 10.0
@@ -114,6 +116,7 @@ def _x11_argv(display: str) -> list[str]:
 
 TICKET_TTL_S = 15.0
 MAX_TICKETS = 16
+TICKET_BODY_S = 5.0
 VIEWER_MAC = "viewer:mac"
 HOST_WINDOWS = "host:windows"
 
@@ -176,10 +179,14 @@ async def stream_session(request: Request) -> Response:
     if not enabled("mac") or screen._mac_gateway():
         raise HTTPException(status_code=404, detail=STREAM_OFF_DETAIL)
     body = b""
-    async for chunk in request.stream():
-        body += chunk
-        if len(body) > 64:  # unauthenticated route: never buffer more than a ticket
-            raise HTTPException(status_code=403, detail=TICKET_REFUSED_DETAIL)
+    try:  # unauthenticated route: never buffer more than a ticket, wait long for it, or log an aborted request
+        async with asyncio.timeout(TICKET_BODY_S):
+            async for chunk in request.stream():
+                body += chunk
+                if len(body) > 64:
+                    break
+    except (TimeoutError, ClientDisconnect):
+        body = b""
     redeemed = redeem_ticket(body.decode("ascii", "replace"), VIEWER_MAC)
     if not redeemed or request.headers.get("origin") not in stream_origins():
         raise HTTPException(status_code=403, detail=TICKET_REFUSED_DETAIL)
@@ -436,9 +443,12 @@ def _clock_reply(data: dict) -> str | None:
 
 async def _send(ws: WebSocket, message: bytes | str) -> None:
     try:
-        await (ws.send_bytes(message) if isinstance(message, bytes) else ws.send_text(message))
+        send = ws.send_bytes(message) if isinstance(message, bytes) else ws.send_text(message)
+        await asyncio.wait_for(send, VIEWER_SILENT_S)
     except RuntimeError:  # the socket closed under us
         raise _Close(1006) from None
+    except asyncio.TimeoutError:  # it stopped reading: a blocked reply must not outlive the silence timer
+        raise _Close(4007) from None
 
 
 class Session:
@@ -449,6 +459,7 @@ class Session:
         self.started = time.monotonic()
         self.flow = Flow(self.started, adaptive=target == "mac")
         self.queue: asyncio.Queue[bytes] = asyncio.Queue()
+        self.queued_bytes = 0
         self.frames = 0
         self.stats: dict[str, float] = {}
         self.code = 1012  # gateway shutdown, unless a task ends the session first
@@ -498,11 +509,17 @@ class Session:
             key = bool(flags & FLAG_KEY)
             started = started or key
             if self.flow.admit(time.monotonic(), key):
-                self.queue.put_nowait(VIEWER_HEADER.pack(flags, ts) + au)
+                message = VIEWER_HEADER.pack(flags, ts) + au
+                self.queued_bytes += len(message)
+                if self.queued_bytes > MAX_QUEUED_BYTES:
+                    raise _Close(4007)
+                self.queue.put_nowait(message)
 
     async def _to_viewer(self) -> None:
         while True:
-            await _send(self.ws, await self.queue.get())
+            message = await self.queue.get()
+            await _send(self.ws, message)
+            self.queued_bytes -= len(message)
             self.frames += 1
 
     async def _gate(self) -> None:
