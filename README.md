@@ -255,7 +255,7 @@ no hardware decoder, or you zoom in past the video's own pixels.
 | Target | Capture and encoder | Route to the phone |
 |---|---|---|
 | `mac` | ScreenCaptureKit, VideoToolbox, 1440 px wide | straight from the Mac's gateway, never through the box |
-| `windows` | ffmpeg `ddagrab`, `h264_nvenc`, 1920x1080 | the agent sends it to the gateway, which passes it on |
+| `windows` | ffmpeg `ddagrab`, `h264_nvenc`, native size | the agent sends it to the gateway, which passes it on |
 | `minipc` | ffmpeg `x11grab`, `h264_vaapi`, native size | from the gateway; noVNC stays connected for input |
 
 | Setting | Set it on | Value |
@@ -290,8 +290,8 @@ from when ffmpeg emits the frame, so capture and encoding time are missing there
 | 1008 | not signed in, or the wrong Origin |
 | 1009 | a message was too big |
 | 4004 | two viewers already watch this target |
-| 4005 | this target cannot stream here: not listed, no helper or ffmpeg, no hardware encoder, or an old agent |
-| 4006 | the capture stopped or went silent, or the PC is offline |
+| 4005 | this target cannot stream here: not listed, no helper or ffmpeg, no access to the render node, no `h264_nvenc` in the PC's ffmpeg, or an old agent |
+| 4006 | the capture stopped or went silent, the PC is offline, or the Mac or mini PC has no hardware encoder |
 | 4007 | the viewer went silent |
 
 To turn one target off, take it out of `SCREEN_STREAM_TARGETS` and restart that gateway. An empty
