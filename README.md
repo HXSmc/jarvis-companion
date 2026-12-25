@@ -279,6 +279,10 @@ no hardware decoder, or you zoom in past the video's own pixels.
   SupplementaryGroups=render
   ```
 
+  On a GPU like the one we tested, leave `minipc` out of `SCREEN_STREAM_TARGETS`. Its VAAPI driver has
+  no rate limit, so keyframes are large, and noVNC is faster on a mostly still screen: 33 ms against
+  50 ms on a direct link, and 100 ms against 716 ms (p50) on a simulated phone link.
+
 Each session logs one line when it ends, for example
 `screen stream: target=mac secs=61 frames=1500 p50=88 p95=170 fps=24.6 hw=1 code=1001`. `p50` and
 `p95` are milliseconds until the frame is decoded. The Mac counts from capture; the other two count
