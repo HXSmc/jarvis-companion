@@ -148,10 +148,11 @@ def test_argv_is_constant_hardware_only_and_never_a_shell(ffmpeg, gateway, monke
     assert all(not kwargs.get("shell") and "creationflags" in kwargs for _, kwargs in calls)
     text = " ".join(stream.ffmpeg_argv(path))
     assert "h264_nvenc" in text and "264 " not in text.replace("h264_nvenc", "") and STREAM_ID not in text
-    for option in ("-delay 0", "-tune ull", "-bf 0", "-g 30", "-b:v 6M", "-f flv",
+    for option in ("-delay 0", "-tune ull", "-bf 0", "-g 30", "-rc vbr -b:v 6M -maxrate 6M -bufsize 400k ", "-f flv",
                    "-filter_complex ddagrab=framerate=30:draw_mouse=1 "):
         assert option in text
     assert "scale" not in text
+    assert "-cq" not in text  # it makes NVENC ignore the cap
 
 
 def test_ffmpeg_must_be_an_absolute_file(tmp_path, monkeypatch):

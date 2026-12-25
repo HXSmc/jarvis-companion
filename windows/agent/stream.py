@@ -60,7 +60,8 @@ def ffmpeg_argv(ffmpeg: str) -> list[str]:
         ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin",
         "-filter_complex", "ddagrab=framerate=30:draw_mouse=1",
         "-c:v", ENCODER, "-preset", "p4", "-tune", "ull", "-zerolatency", "1", "-delay", "0",
-        "-rc", "cbr", "-b:v", "6M", "-bf", "0", "-g", "30",
+        # The small bufsize caps keyframes: a 117 KB one makes the gateway drop to the next keyframe on a phone link.
+        "-rc", "vbr", "-b:v", "6M", "-maxrate", "6M", "-bufsize", "400k", "-bf", "0", "-g", "30",
         "-f", "flv", "-flush_packets", "1", "pipe:1",
     ]
 
