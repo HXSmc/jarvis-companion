@@ -1,6 +1,7 @@
 """Fixed driver Blender runs inside the blender-job.sh sandbox (jfollow10d, j3d-h2).
 
-`blender -b --factory-startup --python blender_job_runner.py -- <jobdir>`: run the job's object.py,
+`blender -b --factory-startup --python blender_job_runner.py -- <jobdir>`: when the Forma stage left
+<jobdir>/model.glb, clear the scene and import it first (its parts keep their names); run the job's object.py,
 then (fixed code, never the job's) light and render a 512x512 Workbench preview to preview.png and
 export the scene to object.glb (GLB, Draco off, no cameras or lights). A failing object.py leaves the
 tail of its traceback in error.txt and exits 1 with nothing exported.
@@ -119,6 +120,12 @@ def main() -> None:
     import bpy  # Blender's own module: only here, inside Blender
     import mathutils  # ships inside Blender, like bpy
 
+    model = os.path.join(job, "model.glb")
+    if os.path.isfile(model):  # the Forma stage's geometry: object.py starts from its named parts only
+        for o in list(bpy.data.objects):
+            bpy.data.objects.remove(o, do_unlink=True)
+        if bpy.ops.import_scene.gltf(filepath=model) != {"FINISHED"}:
+            die(job, "model.glb import failed")
     try:
         runpy.run_path(os.path.join(job, "object.py"), run_name="__main__")
     except BaseException:  # noqa: BLE001 - any failure of the job's script, SystemExit included
