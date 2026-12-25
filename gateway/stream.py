@@ -11,8 +11,9 @@ ticket (POST /screen/mac/stream/ticket) and exchanges it on the Mac's own origin
 never opens a socket.
 
 The PC's agent runs its own ffmpeg: `stream_start` hands it a one-time id, and it
-answers on WS /screen/windows/stream/host (shared bearer + that id) with the same
-frames a viewer gets.
+answers on WS /ws/windows/stream (shared bearer + that id) with the same frames a
+viewer gets. That socket sits next to the agent's /ws because every /screen path but
+POST /screen/launch refuses the shared token.
 
 Helper stdout: <I len><B flags><d capture unix ms> little-endian + Annex-B
 access unit; len 0 = heartbeat. Helper stdin: JSON lines {"keyframe": true},
@@ -53,7 +54,7 @@ if not logger.handlers:
     logger.addHandler(logging.StreamHandler())
     logger.setLevel(logging.INFO)
 
-router = APIRouter(prefix="/screen")
+router = APIRouter()  # no prefix: the PC's socket is not under /screen
 
 HELPER_HEADER = struct.Struct("<IBd")
 VIEWER_HEADER = struct.Struct("<Bd")
@@ -156,7 +157,7 @@ def stream_origins() -> frozenset[str]:
     return good
 
 
-@router.post("/mac/stream/ticket")
+@router.post("/screen/mac/stream/ticket")
 async def stream_ticket(request: Request) -> dict:
     screen._require(request)
     if not enabled("mac"):
@@ -174,7 +175,7 @@ async def stream_ticket(request: Request) -> dict:
     return {"ticket": ticket, "base": base}
 
 
-@router.post("/mac/stream/session")
+@router.post("/screen/mac/stream/session")
 async def stream_session(request: Request) -> Response:
     """Trade a viewer ticket for the normal screen_session cookie (Mac gateway only)."""
     if not enabled("mac") or screen._mac_gateway():
@@ -405,7 +406,7 @@ class AgentHost:
 _waiting_hosts: dict[str, asyncio.Future[AgentHost]] = {}  # host id -> the viewer waiting for it
 
 
-@router.websocket("/windows/stream/host")
+@router.websocket("/ws/windows/stream")
 async def windows_host(ws: WebSocket) -> None:
     host_id = ws.headers.get("x-stream-id", "")
     redeemed = redeem_ticket(host_id, HOST_WINDOWS)
@@ -611,7 +612,7 @@ async def _serve(ws: WebSocket, target: str) -> int:
         _live[target] -= 1
 
 
-@router.websocket("/{target}/stream")
+@router.websocket("/screen/{target}/stream")
 async def stream_ws(ws: WebSocket, target: screen.Target) -> None:
     if not await screen.ws_authorized(ws, stream_origins() if target == "mac" else ()):
         await ws.close(code=1008)
