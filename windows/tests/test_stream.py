@@ -58,6 +58,7 @@ def gateway(monkeypatch):
         def __init__(self):
             self.frames, self.requests, self.closed = [], [], threading.Event()
             self.ws = self.close_code = None
+            self.reads = True
 
         def handle(self, ws):
             self.ws = ws
@@ -69,6 +70,8 @@ def gateway(monkeypatch):
                     else:
                         t = json.loads(message)["t"]
                         ws.send(json.dumps({"t": t, "s": time.time() * 1000 + 5000}))
+                    if not self.reads:  # its buffers fill up, then the PC's sends block
+                        self.closed.wait(8)
             except ConnectionClosed:
                 pass
             self.close_code = ws.close_code
@@ -203,6 +206,21 @@ def test_hung_ffmpeg_is_replaced(ffmpeg, gateway, monkeypatch):
     commands.run_command("stream_start", {"id": STREAM_ID})
     _until(lambda: len(ffmpeg.started()) >= 2)
     assert not _alive(ffmpeg.started()[0])
+
+
+def test_gateway_that_stops_reading_ends_the_capture(ffmpeg, gateway, monkeypatch):
+    """A blocked send must not leave ffmpeg capturing. The peer keeps its TCP socket open."""
+    monkeypatch.setattr(stream, "SEND_STUCK_S", 0.5)
+    monkeypatch.setattr(stream, "CLOCK_INTERVAL_S", 0.1)
+    frames = stream.frames
+    gateway.reads = False
+    monkeypatch.setattr(stream, "frames", lambda pipe: ((1, bytes(256 * 1024)) for _ in frames(pipe) for _ in range(500)))
+    commands.run_command("stream_start", {"id": STREAM_ID})
+    _until(ffmpeg.started)
+    pid = ffmpeg.started()[0]
+    _until(lambda: not _alive(pid), 4)
+    _until(lambda: not [t for t in threading.enumerate() if t.name.startswith("screen-stream")], 3)
+    assert len(ffmpeg.started()) == 1
 
 
 def test_stream_id_and_token_are_never_logged(ffmpeg, gateway, caplog):

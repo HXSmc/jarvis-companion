@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import re
+import socket
 import struct
 import subprocess
 import threading
@@ -35,6 +36,7 @@ RESTART_DELAY_S = 0.5
 MAX_RESTARTS = 5
 RESTART_WINDOW_S = 30.0
 CLOCK_INTERVAL_S = 1.0
+SEND_STUCK_S = 10.0  # the gateway stopped reading: capture must not go on behind a blocked send
 FFMPEG_SILENT_S = 4.0  # ddagrab repeats frames on a still screen, so silence = hung
 CANNOT_STREAM = 4005  # gateway/stream.py: the page then stops asking this PC
 
@@ -108,6 +110,7 @@ class _Capture:
     def __init__(self, ws, ffmpeg: str) -> None:
         self._ws, self._ffmpeg = ws, ffmpeg
         self._closed = threading.Event()
+        self._send_lock = threading.Lock()
         self._proc: subprocess.Popen | None = None
         self._last_frame = time.monotonic()
         self._rtt_ms, self._offset_ms = float("inf"), 0.0
@@ -137,7 +140,7 @@ class _Capture:
                 return
             for flags, au in frames(proc.stdout):
                 self._last_frame = time.monotonic()
-                self._ws.send(FRAME_HEADER.pack(flags, time.time() * 1000 + self._offset_ms) + au)
+                self._send(FRAME_HEADER.pack(flags, time.time() * 1000 + self._offset_ms) + au)
         finally:
             proc.kill()
             code = proc.wait()
@@ -157,14 +160,32 @@ class _Capture:
         except (OSError, ValueError, KeyError, TypeError, WebSocketException):  # TimeoutError is an OSError
             pass
         finally:
-            self._closed.set()
-            if self._proc:
-                self._proc.kill()
+            self._cut()
+
+    def _cut(self) -> None:
+        """End capture now and wake a thread that is blocked sending to a peer that stopped reading."""
+        self._closed.set()
+        if self._proc:
+            self._proc.kill()
+        try:
+            self._ws.socket.shutdown(socket.SHUT_RDWR)
+        except OSError:  # already closed
+            pass
+
+    def _send(self, message: bytes | str) -> None:
+        """Two threads send. If one is stuck in it, the other gives up here and cuts the socket."""
+        if not self._send_lock.acquire(timeout=SEND_STUCK_S):
+            self._cut()
+            raise TimeoutError("send blocked")
+        try:
+            self._ws.send(message)
+        finally:
+            self._send_lock.release()
 
     def _clock_exchange(self, timeout: float) -> None:
         """Gateway clock minus ours, from the fastest round trip so far."""
         sent = time.time() * 1000
-        self._ws.send(json.dumps({"t": sent}))
+        self._send(json.dumps({"t": sent}))
         reply = json.loads(self._ws.recv(timeout))
         rtt = time.time() * 1000 - sent
         if rtt < self._rtt_ms:
