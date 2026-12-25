@@ -615,7 +615,7 @@ canvas.addEventListener("wheel", function (e) {
 // Drag moves a virtual pointer (cursor.js math), taps/long-press click where
 // the POINTER is, never where the finger is. First pointer only; no dblclick,
 // no scroll while ON. Mode is a localStorage preference; position is per-tab
-// (sessionStorage). Shared across targets — a frame-size mismatch re-centres.
+// (sessionStorage), one per target, rescaled to whatever picture is up.
 var cursorMode = false;
 var cursorWrap = document.getElementById("cwrap");
 var cursorEl = document.getElementById("cursor");
@@ -659,7 +659,7 @@ function positionCursor() {
 function saveCursorPos() {
   var d = frameSize();
   try {
-    sessionStorage.setItem("screen.cursorPos",
+    sessionStorage.setItem("screen.cursorPos." + target,
       JSON.stringify({ x: cursor.x, y: cursor.y, frameW: d.w, frameH: d.h }));
   } catch (err) {} // private mode can throw
 }
@@ -693,10 +693,9 @@ function syncCursorToFrame() {
   fitView();
   var p = null;
   try {
-    p = JSON.parse(sessionStorage.getItem("screen.cursorPos") || "null");
+    p = JSON.parse(sessionStorage.getItem("screen.cursorPos." + target) || "null");
   } catch (err) {} // private mode can throw
-  cursor = p && p.frameW === d.w && p.frameH === d.h
-    ? p : initialCursor(d.w, d.h);
+  cursor = rescaleCursor(p, d.w, d.h);
   cursor.x = Math.min(Math.max(cursor.x, 0), d.w - 1);
   cursor.y = Math.min(Math.max(cursor.y, 0), d.h - 1);
   positionCursor();

@@ -67,7 +67,7 @@ function boot(opts = {}) {
     got(name) { return this.sent.filter(m => name in m); }
   }
   class FakeDecoder {
-    static async isConfigSupported(c) { env.asked = c; if (env.hw === "throws") throw new TypeError("bad"); return { supported: env.hw }; }
+    static async isConfigSupported(c) { env.asked = c; await env.hwGate; if (env.hw === "throws") throw new TypeError("bad"); return { supported: env.hw }; }
     constructor(cb) { this.cb = cb; this.state = "unconfigured"; this.decodeQueueSize = 0; env.decoders.push(this); }
     configure(c) { this.config = c; this.state = "configured"; }
     close() { this.state = "closed"; }
@@ -227,6 +227,20 @@ def test_video_replaces_jpeg_after_the_first_decoded_frame():
     """)
 
 
+def test_frames_behind_the_first_keyframe_wait_for_the_decoder_and_stay_in_order():
+    _js("""
+    let release;
+    const e = boot({ hwGate: new Promise(r => { release = r; }) }); await flush(); await e.ws.open();
+    for (let i = 0; i < 3; i++) { await e.ws.video(i === 0); await e.advance(100); }
+    assert.equal(e.frames.length, 0);
+    release(); await flush();
+    const t = e.frames.map(f => f.timestamp);
+    assert.equal(t.length, 3, "a delta was dropped or decoded too early");
+    assert.ok(t[0] < t[1] && t[1] < t[2]);
+    assert.equal(e.ws.got("keyframe").length, 0);
+    """)
+
+
 def test_late_jpeg_or_late_video_frame_never_replaces_the_current_picture():
     _js("""
     let release; const gate = new Promise(r => { release = r; });
@@ -266,8 +280,9 @@ FALLBACKS = {
     "bad_base": ("{ ticket: { ticket: 'T', base: 'http://mac.test' } }", None, True),
     "exchange_failed": ("{ sessionFails: true, ticket: { ticket: 'T', base: 'https://mac.test' } }", None, True),
     "socket_refused": ("{}", "await e.ws.drop(1006);", True),
-    "mac_cookie_not_stored": (MAC_ELSEWHERE, "await e.ws.drop(1006);", False),
-    "mac_socket_never_opens": (MAC_ELSEWHERE, "await e.advance(5000);", False),
+    "mac_cookie_not_stored": (MAC_ELSEWHERE, "await e.ws.drop(1006); await e.advance(30000); await e.ws.drop(1006);", False),
+    "mac_socket_never_opens": (MAC_ELSEWHERE, "await e.advance(40000);", False),
+    "mac_fails_to_open_once": (MAC_ELSEWHERE, "await e.ws.drop(1006);", True),
     "mac_drops_after_opening": (MAC_ELSEWHERE, "await e.ws.open(); await e.ws.drop(1006);", True),
     "socket_never_opens": ("{}", "await e.advance(5000);", True),
     "second_decoder_error": ("{}", "await e.play(); e.decoders[0].fail(); await e.ws.video(); e.decoders[1].fail(); await flush();", True),
@@ -291,7 +306,7 @@ def test_fallback_ends_in_jpeg(name):
     assert.ok(!e.drawn.video, "the canvas must be back on JPEG");
     const tries = () => e.sockets.length + e.fetches.filter(f => f.url.endsWith("/ticket")).length;
     const n = tries();
-    await e.advance(40000);
+    await e.advance(70000); // past the second wait too, which is 60 s
     assert.equal(tries() > n, {str(retries).lower()});
     """)
 
@@ -402,6 +417,40 @@ def test_zoom_threshold():
             "s.percentile([3,1,2],.5),s.avcCodec(new Uint8Array([0,0,1,0x41,1,2,3])))")
     done = subprocess.run(["node", "-e", code], capture_output=True, text=True, check=True)
     assert done.stdout.strip() == "false,false,true,false,true 2 null"
+
+
+def test_fallback_an_opened_mac_socket_resets_the_failure_count():
+    _js(f"""
+    const e = boot({MAC_ELSEWHERE}); await flush();
+    await e.ws.drop(1006);
+    await e.pick("windows"); await e.pick("mac");
+    await e.ws.open(); await e.ws.drop(1006);
+    await e.pick("windows"); await e.pick("mac");
+    await e.ws.drop(1006);                        // first failure since it worked
+    await e.pick("windows"); await e.pick("mac");
+    assert.match(e.ws.url, /mac/); assert.equal(e.live().length, 1);
+    await e.ws.drop(1006);                        // second in a row, across a target switch
+    await e.pick("windows"); await e.pick("mac");
+    assert.equal(e.live().length, 0);
+    """)
+
+
+def test_cursor_returns_to_its_place_after_a_visit_to_another_target():
+    _js("""
+    const e = boot(); await e.play();
+    const near = (x, y) => { const c = e.page.cursor;
+      assert.ok(Math.abs(c.x / c.frameW - x) < 0.01 && Math.abs(c.y / c.frameH - y) < 0.01, JSON.stringify(c)); };
+    const put = (x, y) => { Object.assign(e.page.cursor, { x: x * e.page.cursor.frameW, y: y * e.page.cursor.frameH }); e.page.saveCursorPos(); };
+    put(0.1, 0.8);
+    await e.pick("windows"); await e.advance(500);
+    near(0.5, 0.5);
+    await e.ws.open(); await e.ws.video(true, 2560, 1440);
+    put(0.9, 0.2);
+    await e.pick("mac"); await e.advance(500);
+    assert.equal(e.el("view").width, 1170, "a JPEG comes first"); near(0.1, 0.8);
+    await e.ws.open(); await e.ws.video(); near(0.1, 0.8);
+    await e.pick("windows"); await e.advance(500); near(0.9, 0.2);
+    """)
 
 
 def test_cursor_keeps_its_relative_place_when_the_picture_source_changes():

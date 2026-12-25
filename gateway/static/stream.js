@@ -35,6 +35,8 @@ function createStreamClient(hooks) {
   var noDecoder = false;          // for this page load
   var refused = {};               // targets not to ask again in this page load
 
+  var unopened = 0;               // exchanges in a row whose socket never opened
+
   function send(c, message) {
     if (c.ws && c.ws.readyState === 1) c.ws.send(JSON.stringify(message));
   }
@@ -78,9 +80,10 @@ function createStreamClient(hooks) {
 
   function fail(c, final) {
     if (c !== conn) return;
-    // The Mac took the ticket but its socket never opened: the browser did not keep the
-    // cookie. Every retry would mint another session and push out the owner's older ones.
-    if (c.exchanged && !c.opened) final = refused[target] = true;
+    // The Mac took the ticket but its socket never opened. Once can be the network; twice in a
+    // row means the browser did not keep the cookie, and every retry would mint another
+    // session and push out the owner's older ones.
+    if (c.exchanged && !c.opened && ++unopened > 1) final = refused[target] = true;
     if (Date.now() - c.openedAt > STREAM_RETRY_MIN_MS) retryMs = STREAM_RETRY_MIN_MS; // it did work for a while
     close();
     if (final) return;
@@ -127,7 +130,7 @@ function createStreamClient(hooks) {
     c.seen = Date.now();
     var ws = c.ws = new WebSocket(base.replace(/^http/, "ws") + "/screen/" + target + "/stream");
     ws.binaryType = "arraybuffer";
-    ws.onopen = function () { c.opened = true; c.seen = Date.now(); send(c, { t: Date.now() }); };
+    ws.onopen = function () { c.opened = true; unopened = 0; c.seen = Date.now(); send(c, { t: Date.now() }); };
     ws.onclose = function (e) {
       if (c !== conn) return;
       if (e.code === 1008 || e.code === 4005) refused[target] = true;
