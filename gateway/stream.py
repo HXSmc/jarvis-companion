@@ -106,7 +106,8 @@ def _x11_argv(display: str) -> list[str]:
         FFMPEG, "-hide_banner", "-loglevel", "error", "-nostdin", "-vaapi_device", RENDER_NODE,
         "-f", "x11grab", "-draw_mouse", "0", "-framerate", "30", "-i", display,
         "-vf", "scale=out_color_matrix=bt709:out_range=tv,format=nv12,hwupload",
-        "-c:v", "h264_vaapi", "-async_depth", "1", "-bf", "0", "-g", "30", "-b:v", "6M",
+        "-c:v", "h264_vaapi", "-async_depth", "1", "-bf", "0", "-g", "30",
+        "-rc_mode", "CQP", "-qp", "24",  # the box's VAAPI driver has no bitrate mode
         "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
         "-f", "flv", "-flush_packets", "1", "pipe:1",
     ]
@@ -189,6 +190,7 @@ async def stream_session(request: Request) -> Response:
         body = b""
     redeemed = redeem_ticket(body.decode("ascii", "replace"), VIEWER_MAC)
     if not redeemed or request.headers.get("origin") not in stream_origins():
+        logger.info("screen stream: ticket exchange refused (bad ticket, or Origin not listed)")
         raise HTTPException(status_code=403, detail=TICKET_REFUSED_DETAIL)
     response = Response(status_code=204)
     if screen._authorized(request) != "cookie":  # reopening must not evict a live session
@@ -418,7 +420,7 @@ async def windows_host(ws: WebSocket) -> None:
         await host.released.wait()
     try:
         await ws.close()
-    except RuntimeError:  # the PC already closed
+    except (RuntimeError, WebSocketDisconnect):  # the PC already closed
         pass
 
 
@@ -586,20 +588,25 @@ async def _start_host(target: str) -> HelperHost | AgentHost:
         raise _Close(4005) from None
 
 
+def _not_started(target: str, code: int) -> int:
+    logger.info("screen stream: target=%s code=%d", target, code)
+    return code
+
+
 async def _serve(ws: WebSocket, target: str) -> int:
     """Run one accepted viewer session; returns the close code."""
     # The box never relays Mac video: the phone connects to the Mac directly.
     if not enabled(target) or (target == "mac" and screen._mac_gateway()):
-        return 4005
+        return _not_started(target, 4005)
     if _live[target] >= MAX_VIEWERS:
-        return 4004
+        return _not_started(target, 4004)
     _live[target] += 1
     try:
         session = Session(ws, target, await _start_host(target))
         await session.run()
         return session.code
     except _Close as exc:
-        return exc.code
+        return _not_started(target, exc.code)
     finally:
         _live[target] -= 1
 
@@ -614,5 +621,5 @@ async def stream_ws(ws: WebSocket, target: screen.Target) -> None:
     if ws.client_state is WebSocketState.CONNECTED and code != 1006:  # 1006 = already gone
         try:
             await ws.close(code=code)
-        except RuntimeError:  # it closed while the helper was stopping
+        except (RuntimeError, WebSocketDisconnect):  # it closed while the helper was stopping
             pass

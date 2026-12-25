@@ -26,7 +26,7 @@ import pytest
 import websockets
 from fastapi import FastAPI, Request
 from starlette.testclient import TestClient
-from starlette.websockets import WebSocketDisconnect
+from starlette.websockets import WebSocketDisconnect, WebSocketState
 
 from conftest import AUTH_HEADER, IOS_AUTH_HEADER, IOS_TOKEN, TOKEN, WS_HEADERS_KWARG
 from common import ffmpeg_h264
@@ -594,6 +594,35 @@ def test_flow_ffmpeg_host_drops_until_unblocked_and_a_keyframe():
     assert flow.admit(1.41, False)
 
 
+def test_flow_pauses_the_helper_when_acks_just_stop(helpers, gateway_server):
+    """No viewer message triggers it: only the timer sees that a frame got old."""
+    async def scenario(connect):
+        async with connect() as ws:
+            await ws.recv()
+            await ws.send('{"ack":1}')  # a real, short round trip replaces the assumed 1 s
+            await ws.send('{"keyframe":true}')
+            await ws.recv()
+            await asyncio.sleep(stream.KEYFRAME_INTERVAL_S + 0.2)
+            await ws.send('{"keyframe":true}')
+            assert b'"pause": true' in await asyncio.wait_for(ws.recv(), 3)
+
+    _run(gateway_server, scenario)
+
+
+def test_silent_acks_close_4007_although_the_viewer_still_talks(helpers, gateway_server, monkeypatch):
+    monkeypatch.setattr(stream, "VIEWER_SILENT_S", 0.5)
+
+    async def scenario(connect):
+        async with connect() as ws:
+            with contextlib.suppress(websockets.ConnectionClosed):
+                for _ in range(30):
+                    await ws.send('{"t":1}')
+                    await asyncio.sleep(0.1)
+            assert ws.close_code == 4007
+
+    _run(gateway_server, scenario)
+
+
 def test_flow_commands_reach_the_helper(helpers, gateway_server):
     async def scenario(connect):
         async with connect() as ws:
@@ -635,6 +664,50 @@ def test_log_one_summary_line_and_no_secrets(listed, monkeypatch, caplog):
     assert re.fullmatch(r"screen stream: target=mac secs=\d+ frames=1 p50=88 p95=170 fps=24.6 hw=1 code=1000", lines[0])
     for secret in (ticket, host_id, cookie.split("=", 1)[1], BOX_ORIGIN, IOS_TOKEN, TOKEN, "INJECTED"):
         assert secret not in caplog.text
+
+
+def test_log_a_session_that_never_starts(helpers, monkeypatch, caplog):
+    caplog.set_level(logging.INFO)
+    monkeypatch.setenv("SCREEN_STREAM_TARGETS", "windows,minipc")
+    assert _close_code("mac", IOS_AUTH_HEADER) == 4005
+    monkeypatch.setattr(stream, "helper_cmd", lambda target: None)
+    assert _close_code("minipc", IOS_AUTH_HEADER) == 4005
+    monkeypatch.setitem(stream._live, "minipc", stream.MAX_VIEWERS)
+    assert _close_code("minipc", IOS_AUTH_HEADER) == 4004
+    assert _close_code("windows", IOS_AUTH_HEADER) == 4006  # no agent is connected
+    assert [r.getMessage() for r in caplog.records if r.name == "gateway.stream"] == [
+        "screen stream: target=mac code=4005", "screen stream: target=minipc code=4005",
+        "screen stream: target=minipc code=4004", "screen stream: target=windows code=4006"]
+
+
+def test_log_a_refused_ticket_exchange_without_the_ticket_or_origin(listed, caplog):
+    caplog.set_level(logging.INFO)
+    ticket = _mint()
+    assert _exchange(ticket, "https://evil.example.invalid").status_code == 403
+    lines = [r.getMessage() for r in caplog.records if r.name == "gateway.stream"]
+    assert len(lines) == 1 and lines[0].startswith("screen stream: ticket exchange refused")
+    assert ticket not in lines[0] and "evil" not in lines[0]
+
+
+class GoneSocket:
+    """A peer that left: Starlette's close() raises WebSocketDisconnect."""
+
+    client_state = WebSocketState.CONNECTED
+
+    async def accept(self):
+        pass
+
+    async def close(self, code=1000):
+        raise WebSocketDisconnect(1006)
+
+
+def test_close_to_a_viewer_that_is_gone_is_quiet(monkeypatch):
+    async def answer(value, *args):
+        return value
+
+    monkeypatch.setattr(screen, "ws_authorized", lambda *args: answer(True))
+    monkeypatch.setattr(stream, "_serve", lambda *args: answer(4006))
+    asyncio.run(stream.stream_ws(GoneSocket(), "windows"))
 
 
 def test_log_session_line_is_visible_under_plain_uvicorn():
@@ -854,8 +927,23 @@ def test_minipc_helper_needs_the_render_node_and_only_encodes_in_hardware(monkey
     assert argv[:4] == [sys.executable, str(stream.FFMPEG_HELPER), "--", str(tmp_path / "FFMPEG")]
     assert stream.FFMPEG_HELPER.is_file()
     assert argv[argv.index("-i") + 1] == ":7" and argv[argv.index("-c:v") + 1] == "h264_vaapi"
+    assert "-rc_mode CQP -qp 24" in " ".join(argv) and "-b:v" not in argv
     assert argv[argv.index("-draw_mouse") + 1] == "0"
     assert stream.helper_cmd("windows") is None
+
+
+def test_windows_host_that_is_gone_at_close_is_quiet(monkeypatch):
+    class GoneHost(GoneSocket):
+        headers = {"x-stream-id": stream.mint_ticket(stream.HOST_WINDOWS)}
+
+    async def main():
+        waiting = asyncio.get_running_loop().create_future()
+        waiting.cancel()  # the viewer left during the accept
+        monkeypatch.setitem(stream._waiting_hosts, GoneHost.headers["x-stream-id"], waiting)
+        await stream.windows_host(GoneHost())
+
+    monkeypatch.setattr(screen, "_authorized", lambda ws: "shared")
+    asyncio.run(main())
 
 
 def test_windows_host_offline_pc_is_4006_and_the_shared_token_cannot_ask(helpers):
